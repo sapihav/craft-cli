@@ -6,9 +6,9 @@ A command-line interface for Craft documents. JSON-first, safe to script, and bu
 
 30-second intro. [Watch the full-quality MP4](docs/media/craft-cli-intro.mp4). All output is real craft 2.0 output against demo data.
 
-## December update for sapihav/craft-cli
+## Craft CLI 3.2.0 for sapihav/craft-cli
 
-Build from source for the development version. The installer and Homebrew follow published releases. Moving from 1.x changes JSON output, default read limits and confirmation requirements. See the [migration guide](docs/llm/runtime-and-offline.md).
+Install with `brew install sapihav/tap/craft-cli` or update with `brew upgrade sapihav/tap/craft-cli`. Moving from 1.x changes JSON output, default read limits and confirmation requirements. See the [migration guide](docs/llm/runtime-and-offline.md).
 
 This fork incorporates upstream through December 7 and adds table formatting, rich task reads and collection shortcuts. The [December API review](PARITY.md) covers limitations and changes to older commands.
 

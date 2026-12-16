@@ -35,7 +35,7 @@ var (
 	transformExpr  string
 	dataSource     string
 	cfgManager     *config.Manager
-	version        = "3.2.0-dev"
+	version        = "3.2.0"
 
 	// Global flags for LLM/scripting friendliness
 	quietMode      bool

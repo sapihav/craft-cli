@@ -68,7 +68,7 @@ Only for an explicitly requested release. When the user says "go release", "run 
 - Update `README.md`, `docs/llm/`, and `AGENTS.md` for any user-facing, LLM-facing, or process changes
 - Choose the version bump from compatibility: patch for fixes, minor for additive public behavior, major for breaking command/output changes
 - Commit release changes, tag `vX.Y.Z`, push main first, then push the tag
-- No release workflow exists: build with `goreleaser release --clean --skip=publish`, then publish with `gh release create vX.Y.Z dist/*.tar.gz dist/*.zip dist/checksums.txt --notes-file NOTES.md` (uses the `gh` login, no `GITHUB_TOKEN`). Write the release notes by hand; the goreleaser changelog only lists commit subjects
+- Pushing a version tag to sapihav/craft-cli starts the Release workflow. It publishes the archives, checksums and Homebrew formula in sapihav/homebrew-tap. Verify the run before editing the release notes. Check every formula URL and SHA-256 against the published assets.
 - Post-release, run `craft upgrade` (not a manual copy) on this host and verify `craft version`, `craft info`, `craft list`, and `gh release view vX.Y.Z`. When asked to roll out to other devices, use `craft upgrade` over the SSH aliases in `~/.config/agent-policy/reference/devices.md` and confirm `craft version` on each
 - If the intended version bump is ambiguous, ask the user before changing the version or tagging
 
