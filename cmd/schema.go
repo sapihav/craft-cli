@@ -12,13 +12,18 @@ import (
 
 // CommandSchema describes a CLI command for machine consumption
 type CommandSchema struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Usage       string          `json:"usage"`
-	Flags       []FlagSchema    `json:"flags,omitempty"`
-	Subcommands []CommandSchema `json:"subcommands,omitempty"`
-	Examples    []string        `json:"examples,omitempty"`
-	Safety      *SafetyInfo     `json:"safety,omitempty"`
+	Effect               *CommandEffect  `json:"contract,omitempty"`
+	SchemaVersion        string          `json:"schema_version,omitempty"`
+	Name                 string          `json:"name"`
+	Description          string          `json:"description"`
+	Usage                string          `json:"usage"`
+	Flags                []FlagSchema    `json:"flags,omitempty"`
+	Subcommands          []CommandSchema `json:"subcommands,omitempty"`
+	Examples             []string        `json:"examples,omitempty"`
+	Safety               *SafetyInfo     `json:"safety,omitempty"`
+	Backends             []string        `json:"backends,omitempty"`
+	RequiredCapabilities []string        `json:"required_capabilities,omitempty"`
+	OptionalCapabilities []string        `json:"optional_capabilities,omitempty"`
 }
 
 // FlagSchema describes a command flag
@@ -54,17 +59,29 @@ Examples:
   craft schema --commands-only    # Just command names and descriptions`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		commandFilter, _ := cmd.Flags().GetString("command")
+		if commandFilter == "" && len(args) > 0 {
+			commandFilter = strings.Join(args, " ")
+		}
+		if commandFilter != "" {
+			found, rest, err := rootCmd.Find(strings.Fields(commandFilter))
+			if err != nil || found == rootCmd || len(rest) > 0 {
+				return fmt.Errorf("unknown command: %s", commandFilter)
+			}
+		}
 		commandsOnly, _ := cmd.Flags().GetBool("commands-only")
 
+		legacy, _ := cmd.Flags().GetBool("legacy")
+		if !legacy && !commandsOnly {
+			return outputSchemaJSON(cliSpec(commandFilter))
+		}
 		schema := buildSchema(rootCmd)
 
 		if commandFilter != "" {
-			for _, sc := range schema.Subcommands {
-				if sc.Name == commandFilter {
-					return outputSchemaJSON(sc)
-				}
+			found, rest, err := rootCmd.Find(strings.Fields(commandFilter))
+			if err != nil || len(rest) > 0 || found == rootCmd {
+				return fmt.Errorf("unknown command: %s", commandFilter)
 			}
-			return fmt.Errorf("unknown command: %s", commandFilter)
+			return outputSchemaJSON(buildSchema(found))
 		}
 
 		if commandsOnly {
@@ -85,6 +102,7 @@ Examples:
 
 func init() {
 	rootCmd.AddCommand(schemaCmd)
+	schemaCmd.Flags().Bool("legacy", false, "Emit the pre-CLI-Spec nested manifest for compatibility")
 	schemaCmd.Flags().String("command", "", "Show schema for a specific command only")
 	schemaCmd.Flags().Bool("commands-only", false, "Output only command names and descriptions")
 }
@@ -94,6 +112,9 @@ func buildSchema(cmd *cobra.Command) CommandSchema {
 		Name:        cmd.Name(),
 		Description: cmd.Short,
 		Usage:       cmd.UseLine(),
+	}
+	if cmd == rootCmd {
+		schema.SchemaVersion = "2026-07-08"
 	}
 
 	// Collect examples
@@ -107,9 +128,10 @@ func buildSchema(cmd *cobra.Command) CommandSchema {
 			return
 		}
 		fs := FlagSchema{
-			Name: "--" + f.Name,
-			Type: f.Value.Type(),
-			Desc: f.Usage,
+			Name:     "--" + f.Name,
+			Type:     f.Value.Type(),
+			Desc:     f.Usage,
+			Required: len(f.Annotations[cobra.BashCompOneRequiredFlag]) > 0,
 		}
 		if f.Shorthand != "" {
 			fs.Short = "-" + f.Shorthand
@@ -121,11 +143,17 @@ func buildSchema(cmd *cobra.Command) CommandSchema {
 	})
 
 	// Add safety metadata based on command name
-	schema.Safety = inferSafety(cmd.Name())
+	effect, declared := declaredEffect(cmd)
+	if declared {
+		schema.Safety = &SafetyInfo{ReadOnly: effect.Effects == "read_only", Destructive: effect.Destructive, Idempotent: effect.Effects == "read_only" || effect.Effects == "idempotent", DryRun: effect.Effects != "read_only"}
+		schema.Effect = &effect
+	}
+	schema.Backends, schema.RequiredCapabilities, schema.OptionalCapabilities = inferCommandCapabilities(cmd)
 
 	// Collect subcommands
 	for _, sub := range cmd.Commands() {
-		if sub.IsAvailableCommand() && sub.Name() != "help" && sub.Name() != "schema" {
+		isRootSchemaCommand := cmd.Name() == "craft" && sub.Name() == "schema"
+		if sub.IsAvailableCommand() && sub.Name() != "help" && !isRootSchemaCommand {
 			subSchema := buildSchema(sub)
 			schema.Subcommands = append(schema.Subcommands, subSchema)
 		}
@@ -134,19 +162,94 @@ func buildSchema(cmd *cobra.Command) CommandSchema {
 	return schema
 }
 
-func inferSafety(name string) *SafetyInfo {
-	switch name {
-	case "list", "get", "search", "info", "connection", "version", "folders", "tasks", "collections", "llm", "schema":
-		return &SafetyInfo{ReadOnly: true, Destructive: false, Idempotent: true, DryRun: false}
-	case "create":
-		return &SafetyInfo{ReadOnly: false, Destructive: false, Idempotent: false, DryRun: true}
-	case "update", "move":
-		return &SafetyInfo{ReadOnly: false, Destructive: false, Idempotent: true, DryRun: true}
-	case "delete", "clear":
-		return &SafetyInfo{ReadOnly: false, Destructive: true, Idempotent: true, DryRun: true}
-	default:
-		return &SafetyInfo{ReadOnly: false, Destructive: false, Idempotent: false, DryRun: true}
+func inferCommandCapabilities(cmd *cobra.Command) ([]string, []string, []string) {
+	path := cmd.CommandPath()
+	name := cmd.Name()
+
+	if strings.HasPrefix(path, "craft mcp") {
+		return []string{"mcp"}, []string{"mcp"}, nil
 	}
+	if strings.HasPrefix(path, "craft images") {
+		return []string{"mcp"}, []string{"mcp", "images.view"}, nil
+	}
+	if path == "craft batch" {
+		return []string{"mcp"}, []string{"mcp", "batch"}, nil
+	}
+	if strings.HasPrefix(path, "craft audit") {
+		return []string{"local"}, []string{"audit"}, nil
+	}
+	if strings.HasPrefix(path, "craft profiles") {
+		return []string{"local"}, []string{"profiles"}, nil
+	}
+	if strings.HasPrefix(path, "craft collections views") || strings.HasPrefix(path, "craft collections active-view") {
+		return []string{"rest", "mcp"}, []string{"collections.views"}, []string{"mcp", "blocks.revert"}
+	}
+	if path == "craft collections rename" {
+		return []string{"mcp"}, []string{"mcp", "write"}, nil
+	}
+
+	if strings.HasPrefix(path, "craft whiteboards elements") {
+		return []string{"mcp"}, []string{"mcp", "whiteboards.read"}, nil
+	}
+	if strings.Contains(path, "resolve-link") ||
+		strings.Contains(path, "explore-icons") ||
+		strings.Contains(path, "explore-themes") ||
+		strings.Contains(path, "explore-washi") ||
+		strings.Contains(path, "search-unsplash") ||
+		strings.Contains(path, "revert") {
+		return []string{"mcp"}, []string{"mcp"}, nil
+	}
+
+	backends := []string{"rest"}
+	var required []string
+	var optional []string
+
+	switch name {
+	case "list", "get", "search", "connection", "info", "docs", "limits", "version", "schema", "llm", "completion", "links":
+		required = []string{"read"}
+	case "create", "add", "upload":
+		required = []string{"write"}
+	case "update", "move":
+		required = []string{"write"}
+	case "delete", "clear", "remove":
+		required = []string{"write", "delete"}
+	}
+
+	if strings.HasPrefix(path, "craft blocks") {
+		backends = []string{"rest", "mcp"}
+		optional = append(optional, "mcp", "blocks.style", "blocks.revert")
+	}
+	if path == "craft list" {
+		backends = []string{"rest", "mcp"}
+		optional = append(optional, "cursor")
+	}
+	if strings.HasPrefix(path, "craft collections") {
+		optional = append(optional, "mcp", "collections.views")
+	}
+	if strings.HasPrefix(path, "craft whiteboards") {
+		required = append(required, "whiteboards")
+	}
+	if strings.HasPrefix(path, "craft local") {
+		return []string{"local"}, []string{"craft-app"}, nil
+	}
+
+	if len(required) == 0 && len(optional) == 0 {
+		return backends, nil, nil
+	}
+	return backends, uniqueStrings(required), uniqueStrings(optional)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := map[string]bool{}
+	var result []string
+	for _, value := range values {
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	return result
 }
 
 func schemaParseExamples(examples string) []string {

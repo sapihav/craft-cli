@@ -82,8 +82,8 @@ func TestBlocksImageCmd_DryRunJSON(t *testing.T) {
 	if target["id"] != "img-1" {
 		t.Errorf("expected id 'img-1', got %v", target["id"])
 	}
-	if target["path"] != "/blocks/img-1/image" {
-		t.Errorf("expected path /blocks/img-1/image, got %v", target["path"])
+	if target["path"] != "/blocks?id=img-1&maxDepth=0" {
+		t.Errorf("expected path /blocks?id=img-1&maxDepth=0, got %v", target["path"])
 	}
 	if target["format"] != "png" {
 		t.Errorf("expected format png, got %v", target["format"])

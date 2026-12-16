@@ -1,95 +1,104 @@
 package cmd
 
 import (
-	"encoding/json"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestBlocksRevertCmd_RequiresArg(t *testing.T) {
-	// cobra.ExactArgs(1) is enforced via Args; verify directly.
-	if err := blocksRevertCmd.Args(blocksRevertCmd, []string{}); err == nil {
-		t.Fatal("expected error for missing block-id arg")
+func TestNormalizeAddBlocksDefaultsMissingTypeToText(t *testing.T) {
+	blocks := []map[string]interface{}{
+		{"markdown": "Catering menu requirement"},
 	}
-	if err := blocksRevertCmd.Args(blocksRevertCmd, []string{"a", "b"}); err == nil {
-		t.Fatal("expected error for too many args")
-	}
-	if err := blocksRevertCmd.Args(blocksRevertCmd, []string{"valid-id"}); err != nil {
-		t.Fatalf("expected no error for one arg, got %v", err)
+	normalizeAddBlocks(blocks)
+	if blocks[0]["type"] != "text" {
+		t.Fatalf("type = %v, want text", blocks[0]["type"])
 	}
 }
 
-func TestBlocksRevertCmd_RejectsBadID(t *testing.T) {
-	t.Cleanup(func() { dryRun = false })
-
-	cases := []string{"../etc/passwd", "id?with=query", "id/with/slash", ""}
-	for _, bad := range cases {
-		err := blocksRevertCmd.RunE(blocksRevertCmd, []string{bad})
-		if err == nil {
-			t.Errorf("expected validation error for %q", bad)
+func TestNormalizeAddBlocksInfersNonTextTypes(t *testing.T) {
+	blocks := []map[string]interface{}{
+		{"lineStyle": "strong"},
+		{"language": "go", "rawCode": "fmt.Println()"},
+		{"fileName": "menu.pdf"},
+		{"title": "Reference", "url": "https://example.com"},
+	}
+	normalizeAddBlocks(blocks)
+	want := []string{"line", "code", "file", "richUrl"}
+	for i := range want {
+		if blocks[i]["type"] != want[i] {
+			t.Fatalf("blocks[%d].type = %v, want %s", i, blocks[i]["type"], want[i])
 		}
 	}
 }
 
-func TestBlocksRevertCmd_DryRunJSON(t *testing.T) {
-	t.Cleanup(func() {
-		dryRun = false
-		outputFormat = ""
-		quietMode = false
-	})
+func TestReadBlocksInputFromJSONFile(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "blocks-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`[{"markdown":"from file"}]`); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	dryRun = true
-	outputFormat = "json"
-
-	out := captureStdout(t, func() {
-		_ = blocksRevertCmd.RunE(blocksRevertCmd, []string{"block-1"})
-	})
-
-	var got map[string]interface{}
-	if err := json.Unmarshal([]byte(out), &got); err != nil {
-		t.Fatalf("dry-run output not JSON: %v\noutput: %s", err, out)
+	blocks, err := readBlocksInput("", file.Name(), false)
+	if err != nil {
+		t.Fatalf("readBlocksInput() error = %v", err)
 	}
-	if got["dry_run"] != true {
-		t.Errorf("expected dry_run=true, got %v", got["dry_run"])
-	}
-	if got["action"] != "revert block" {
-		t.Errorf("expected action 'revert block', got %v", got["action"])
-	}
-	target, ok := got["target"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("missing target: %v", got)
-	}
-	if target["id"] != "block-1" {
-		t.Errorf("expected id 'block-1', got %v", target["id"])
-	}
-	if target["method"] != "POST" {
-		t.Errorf("expected method POST, got %v", target["method"])
-	}
-	if target["path"] != "/blocks/block-1/revert" {
-		t.Errorf("expected path /blocks/block-1/revert, got %v", target["path"])
+	if got := blocks[0]["markdown"]; got != "from file" {
+		t.Fatalf("markdown = %v, want from file", got)
 	}
 }
 
-func TestBlocksRevertCmd_DryRunText(t *testing.T) {
-	t.Cleanup(func() {
-		dryRun = false
-		outputFormat = ""
-	})
-
-	dryRun = true
-	outputFormat = "table" // any non-json, non-empty value forces text dry-run
-
-	out := captureStdout(t, func() {
-		_ = blocksRevertCmd.RunE(blocksRevertCmd, []string{"block-7"})
-	})
-
-	if !strings.Contains(out, "[dry-run]") {
-		t.Errorf("expected [dry-run] prefix, got %q", out)
+func TestReadBlocksInputRejectsMultipleSources(t *testing.T) {
+	_, err := readBlocksInput(`{"markdown":"inline"}`, "blocks.json", false)
+	if err == nil {
+		t.Fatal("expected error")
 	}
-	if !strings.Contains(out, "revert block") {
-		t.Errorf("expected 'revert block' in output, got %q", out)
+}
+
+func TestApplyRESTPageStylingMapsContractFields(t *testing.T) {
+	blocks := []map[string]interface{}{{
+		"id": "page", "themeId": "default", "bgColor": "#ffffff", "pageWidth": "wide", "fontFamily": "serif",
+		"coverURL": "https://example.com/c.jpg", "coverAttribution": "Photo by A", "coverCrop": `{"x":0,"y":0.1,"width":1,"height":0.5}`,
+	}}
+	if err := applyRESTPageStyling(blocks); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "block-7") {
-		t.Errorf("expected id in output, got %q", out)
+	want := map[string]interface{}{
+		"themeId": "default", "backgroundColor": "#ffffff", "pageWidth": "wide", "fontFamily": "serif",
+		"coverImage": map[string]interface{}{
+			"url": "https://example.com/c.jpg", "unsplashAttribution": "Photo by A",
+			"cropMask": map[string]interface{}{"x": 0.0, "y": 0.1, "width": 1.0, "height": 0.5},
+		},
+	}
+	if !reflect.DeepEqual(blocks[0]["styling"], want) || len(blocks[0]) != 2 {
+		t.Fatalf("unexpected block: %#v", blocks[0])
+	}
+}
+
+func TestApplyRESTPageStylingRejectsInvalidInput(t *testing.T) {
+	for name, block := range map[string]map[string]interface{}{
+		"unknown font family":        {"fontFamily": "comic"},
+		"crop without cover url":     {"coverCrop": `{"x":0}`},
+		"attribution without cover":  {"coverAttribution": "Photo by A"},
+		"crop that is not an object": {"coverURL": "https://example.com/c.jpg", "coverCrop": "[1]"},
+	} {
+		if err := applyRESTPageStyling([]map[string]interface{}{block}); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestMCPBlocksRejectRESTOnlyPageStyling(t *testing.T) {
+	for _, key := range []string{"pageWidth", "fontFamily"} {
+		_, err := buildMCPBlocksCommand("update", []map[string]interface{}{{"id": "page", key: "x"}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "REST-only") {
+			t.Errorf("%s: expected REST-only error, got %v", key, err)
+		}
 	}
 }

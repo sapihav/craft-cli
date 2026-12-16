@@ -19,8 +19,8 @@ func TestGetBlockImage_HappyPathBinary(t *testing.T) {
 		if r.Method != "GET" {
 			t.Errorf("Expected GET, got %s", r.Method)
 		}
-		if r.URL.Path != "/blocks/img-1/image" {
-			t.Errorf("Expected /blocks/img-1/image, got %s", r.URL.Path)
+		if r.URL.RequestURI() != "/blocks?id=img-1&maxDepth=0" {
+			t.Errorf("Expected image block query, got %s", r.URL.Path)
 		}
 		if got := r.Header.Get("Accept"); got != "image/png" {
 			t.Errorf("Expected Accept=image/png, got %q", got)
@@ -68,6 +68,9 @@ func TestGetBlockImage_FollowsJSONRedirect(t *testing.T) {
 
 	// Asset server (mock CDN)
 	asset := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("sent token to asset host")
+		}
 		w.Header().Set("Content-Type", "image/webp")
 		_, _ = w.Write(finalBytes)
 	}))
@@ -80,7 +83,7 @@ func TestGetBlockImage_FollowsJSONRedirect(t *testing.T) {
 	}))
 	defer api.Close()
 
-	client := newTestClient(api.URL)
+	client := NewClientWithKey(api.URL, "fixture")
 	got, ct, err := client.GetBlockImage("img-3", "webp")
 	if err != nil {
 		t.Fatalf("GetBlockImage error: %v", err)
@@ -254,17 +257,10 @@ func TestGetTask_HappyPath(t *testing.T) {
 		if r.Method != "GET" {
 			t.Errorf("Expected GET, got %s", r.Method)
 		}
-		if r.URL.Path != "/tasks/task-1" {
-			t.Errorf("Expected /tasks/task-1, got %s", r.URL.Path)
+		if r.URL.RequestURI() != "/blocks?id=task-1&maxDepth=0" {
+			t.Errorf("Expected task block query, got %s", r.URL.Path)
 		}
-		_ = json.NewEncoder(w).Encode(models.Task{
-			ID:           "task-1",
-			BlockID:      "block-1",
-			DocumentID:   "doc-1",
-			Markdown:     "Buy milk",
-			State:        "todo",
-			ScheduleDate: "2026-05-01",
-		})
+		_ = json.NewEncoder(w).Encode(models.Block{ID: "task-1", Markdown: "Buy milk", TaskInfo: &models.TaskInfo{State: "todo", ScheduleDate: "2026-05-01"}})
 	}))
 	defer server.Close()
 

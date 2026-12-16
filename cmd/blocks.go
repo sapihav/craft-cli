@@ -3,14 +3,14 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
-	"io"
+	"golang.org/x/term"
 	"os"
 	"strconv"
 	"strings"
 
+	craftmcp "github.com/ashrafali/craft-cli/internal/mcp"
 	"github.com/ashrafali/craft-cli/internal/models"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var blocksCmd = &cobra.Command{
@@ -62,6 +62,9 @@ Examples:
 			if len(args) == 0 {
 				return fmt.Errorf("block-id is required when not using --date")
 			}
+			if err := validateResourceID(args[0], "block-id"); err != nil {
+				return err
+			}
 			block, err = client.GetBlockWithOptions(args[0], blockDepth, blockMetadata)
 		}
 		if err != nil {
@@ -99,32 +102,57 @@ var (
 	blockMetadata   bool
 
 	// JSON mode flags
-	blockJSON  string
-	blockStdin bool
+	blockJSON     string
+	blockJSONFile string
+	blockStdin    bool
 
 	// Styling flags (shared between add and update)
-	blockType             string
-	blockTextStyle        string
-	blockListStyle        string
-	blockDecorations      string
-	blockColor            string
-	blockFont             string
-	blockTextAlignment    string
-	blockIndentationLevel string
-	blockLineStyle        string
-	blockLanguage         string
-	blockRawCode          string
-	blockURL              string
-	blockAltText          string
-	blockFileName         string
-	blockTitle            string
-	blockDescription      string
-	blockLayout           string
-	blockBlockLayout      string
-	blockCardLayout       string
-	blockTaskState        string
-	blockScheduleDate     string
-	blockDeadlineDate     string
+	blockType              string
+	blockTextStyle         string
+	blockListStyle         string
+	blockDecorations       string
+	blockColor             string
+	blockColorDark         string
+	blockFont              string
+	blockFontFamily        string
+	blockPageWidth         string
+	blockTextAlignment     string
+	blockIndentationLevel  string
+	blockLineStyle         string
+	blockLanguage          string
+	blockRawCode           string
+	blockURL               string
+	blockAltText           string
+	blockFileName          string
+	blockTitle             string
+	blockDescription       string
+	blockLayout            string
+	blockBlockLayout       string
+	blockCardLayout        string
+	blockTaskState         string
+	blockScheduleDate      string
+	blockDeadlineDate      string
+	blockThemeType         string
+	blockUnsplashPage      int
+	blockRevertInfo        string
+	blockRevertInfoFile    string
+	blockSaveRevert        string
+	blockDiff              bool
+	blockThemeID           string
+	blockTextColor         string
+	blockBGColor           string
+	blockThemeColor        string
+	blockCoverURL          string
+	blockCoverCrop         string
+	blockCoverAttribution  string
+	blockBackdropType      string
+	blockBackdropColor     string
+	blockBackdropColors    string
+	blockBackdropDirection string
+	blockBackdropURL       string
+	blockSeparator         string
+	blockWashiPattern      string
+	blockWashiColor        string
 )
 
 var blocksAddCmd = &cobra.Command{
@@ -135,7 +163,8 @@ var blocksAddCmd = &cobra.Command{
 Three input modes:
   1. Flags:  --markdown "text" with optional styling flags
   2. JSON:   --json '[{"type":"text","markdown":"..."}]'
-  3. Stdin:  echo '[...]' | craft blocks add PAGE_ID --stdin
+  3. File/stdin: craft blocks add PAGE_ID --json-file blocks.json
+                 echo '[...]' | craft blocks add PAGE_ID --stdin
 
 Positions:
   start  - Add at the beginning of the page
@@ -157,37 +186,68 @@ Styling Examples:
 
 JSON Examples:
   craft blocks add PAGE_ID --json '[{"type":"text","textStyle":"h1","markdown":"# Heading"}]'
+  craft blocks add PAGE_ID --json '{"markdown":"Text block; type defaults to text"}'
   craft blocks add PAGE_ID --json '{"type":"line","lineStyle":"strong"}'
+  craft blocks add PAGE_ID --json-file blocks.json
   echo '[{"type":"text","markdown":"piped"}]' | craft blocks add PAGE_ID --stdin`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		client, err := getAPIClient()
-		if err != nil {
-			return err
-		}
-
 		var blocks []map[string]interface{}
+		var err error
 
 		switch {
-		case blockStdin:
-			blocks, err = parseBlocksFromStdin()
+		case blockStdin || blockJSONFile != "" || blockJSON != "":
+			blocks, err = readBlocksInput(blockJSON, blockJSONFile, blockStdin)
 			if err != nil {
 				return err
 			}
-		case blockJSON != "":
-			blocks, err = parseBlocksJSON(blockJSON)
-			if err != nil {
-				return err
-			}
+			normalizeAddBlocks(blocks)
 		default:
 			block := buildBlockFromFlags(cmd)
-			if len(block) == 0 {
+			if len(block) == 0 && !hasTableFlags(cmd) {
 				return fmt.Errorf("provide --markdown, --json, --stdin, or a block type like --type line")
 			}
 			blocks = []map[string]interface{}{block}
 		}
 
 		position, err := buildAddPosition(cmd, args)
+		if err != nil {
+			return err
+		}
+		if id, ok := position["pageId"].(string); ok {
+			if err := validateResourceID(id, "page-id"); err != nil {
+				return err
+			}
+		}
+		if id, ok := position["siblingId"].(string); ok {
+			if err := validateResourceID(id, "sibling-id"); err != nil {
+				return err
+			}
+		}
+
+		useMCP, err := shouldUseMCPBlocks(cmd)
+		if err != nil {
+			return err
+		}
+		if err := prepareTables(cmd, blocks, true, useMCP); err != nil {
+			return err
+		}
+		if useMCP {
+			return runMCPBlocksMutation(cmd, "add", blocks, position)
+		}
+		if err := applyRESTPageStyling(blocks); err != nil {
+			return err
+		}
+		if isDryRun() {
+			return dryRunOutput("add blocks", map[string]interface{}{
+				"blocks":   blocks,
+				"position": position,
+				"count":    len(blocks),
+				"backend":  "rest",
+			})
+		}
+
+		client, err := getAPIClient()
 		if err != nil {
 			return err
 		}
@@ -223,7 +283,8 @@ var blocksUpdateCmd = &cobra.Command{
 Three input modes:
   1. Flags:  BLOCK_ID --markdown "text" with optional styling flags
   2. JSON:   --json '[{"id":"ID","color":"#ff0000"}]'
-  3. Stdin:  echo '[...]' | craft blocks update --stdin
+  3. File/stdin: craft blocks update --json-file blocks.json
+                 echo '[...]' | craft blocks update --stdin
 
 Flag Examples:
   craft blocks update BLOCK_ID --markdown "New text"
@@ -234,6 +295,7 @@ Flag Examples:
 JSON Examples:
   craft blocks update --json '[{"id":"ID","textStyle":"h2","color":"#0400ff"}]'
   craft blocks update --json '{"id":"ID","markdown":"Updated"}'
+  craft blocks update --json-file blocks.json
   echo '[{"id":"ID","color":"#00ca85"}]' | craft blocks update --stdin`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -241,8 +303,8 @@ JSON Examples:
 		var err error
 
 		switch {
-		case blockStdin:
-			blocks, err = parseBlocksFromStdin()
+		case blockStdin || blockJSONFile != "" || blockJSON != "":
+			blocks, err = readBlocksInput(blockJSON, blockJSONFile, blockStdin)
 			if err != nil {
 				return err
 			}
@@ -250,26 +312,38 @@ JSON Examples:
 				if _, ok := b["id"]; !ok {
 					return fmt.Errorf("each block in JSON must have an \"id\" field for update")
 				}
-			}
-		case blockJSON != "":
-			blocks, err = parseBlocksJSON(blockJSON)
-			if err != nil {
-				return err
-			}
-			for _, b := range blocks {
-				if _, ok := b["id"]; !ok {
-					return fmt.Errorf("each block in JSON must have an \"id\" field for update")
+				if id, ok := b["id"].(string); ok {
+					if err := validateResourceID(id, "block-id"); err != nil {
+						return err
+					}
 				}
 			}
 		default:
 			if len(args) == 0 {
 				return fmt.Errorf("block-id argument is required when not using --json or --stdin")
 			}
+			if err := validateResourceID(args[0], "block-id"); err != nil {
+				return err
+			}
 			block := buildUpdateFromFlags(cmd, args[0])
-			if len(block) <= 1 { // only "id" present
+			if len(block) <= 1 && !hasTableFlags(cmd) {
 				return fmt.Errorf("at least one property to update is required (e.g. --markdown, --color, --text-style)")
 			}
 			blocks = []map[string]interface{}{block}
+		}
+
+		useMCP, err := shouldUseMCPBlocks(cmd)
+		if err != nil {
+			return err
+		}
+		if err := prepareTables(cmd, blocks, false, useMCP); err != nil {
+			return err
+		}
+		if useMCP {
+			return runMCPBlocksMutation(cmd, "update", blocks, nil)
+		}
+		if err := applyRESTPageStyling(blocks); err != nil {
+			return err
 		}
 
 		if isDryRun() {
@@ -280,7 +354,7 @@ JSON Examples:
 				}
 			}
 			return dryRunOutput("update blocks", map[string]interface{}{
-				"block_ids": ids, "count": len(blocks),
+				"block_ids": ids, "count": len(blocks), "blocks": blocks, "backend": "rest",
 			})
 		}
 
@@ -305,14 +379,24 @@ JSON Examples:
 }
 
 var blocksDeleteCmd = &cobra.Command{
-	Use:   "delete [block-id]",
-	Short: "Delete a block",
-	Long:  "Delete a specific block from a document",
-	Args:  cobra.ExactArgs(1),
+	Use:   "delete <block-id...>",
+	Short: "Delete one or more blocks",
+	Long:  "Delete specific blocks from a document. Multiple IDs are sent in a single API request.",
+	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		for _, id := range args {
+			if err := validateResourceID(id, "block-id"); err != nil {
+				return err
+			}
+		}
 		if isDryRun() {
-			return dryRunOutput("delete block", map[string]interface{}{
-				"id": args[0], "destructive": true,
+			if len(args) == 1 {
+				return dryRunOutput("delete block", map[string]interface{}{
+					"id": args[0], "destructive": true,
+				})
+			}
+			return dryRunOutput("delete blocks", map[string]interface{}{
+				"ids": args, "count": len(args), "destructive": true,
 			})
 		}
 
@@ -321,16 +405,16 @@ var blocksDeleteCmd = &cobra.Command{
 			return err
 		}
 
-		blockID := args[0]
-		if err := validateResourceID(blockID, "block ID"); err != nil {
-			return err
-		}
-		if err := client.DeleteBlock(blockID); err != nil {
+		if err := client.DeleteBlocks(args); err != nil {
 			return err
 		}
 
 		if !isQuiet() {
-			fmt.Printf("Block %s deleted\n", blockID)
+			if len(args) == 1 {
+				fmt.Printf("Block %s deleted\n", args[0])
+			} else {
+				fmt.Printf("%d blocks deleted\n", len(args))
+			}
 		}
 		return nil
 	},
@@ -349,6 +433,12 @@ Examples:
 		if blockTargetPage == "" {
 			return fmt.Errorf("--to is required")
 		}
+		if err := validateResourceID(args[0], "block-id"); err != nil {
+			return err
+		}
+		if err := validateResourceID(blockTargetPage, "page-id"); err != nil {
+			return err
+		}
 		if blockPosition == "" {
 			blockPosition = "end"
 		}
@@ -365,12 +455,6 @@ Examples:
 		}
 
 		blockID := args[0]
-		if err := validateResourceID(blockID, "block ID"); err != nil {
-			return err
-		}
-		if err := validateResourceID(blockTargetPage, "target page ID"); err != nil {
-			return err
-		}
 		if err := client.MoveBlock(blockID, blockTargetPage, blockPosition); err != nil {
 			return err
 		}
@@ -382,53 +466,39 @@ Examples:
 	},
 }
 
-var blocksRevertCmd = &cobra.Command{
-	Use:   "revert [block-id]",
-	Short: "Revert a block to its previous state",
-	Long: `Revert a block change, restoring its previous state.
-
-Mirrors the MCP blocks_revert tool. Returns the post-revert block when the
-API echoes one. Use --dry-run to preview the planned mutation.
-
-Examples:
-  craft blocks revert BLOCK_ID
-  craft blocks revert BLOCK_ID --dry-run
-  craft blocks revert BLOCK_ID --quiet`,
-	Args: cobra.ExactArgs(1),
+var blocksExploreThemesCmd = &cobra.Command{
+	Use:   "explore-themes",
+	Short: "Explore Craft block themes through MCP",
+	Long:  "Explore Craft block themes through the Craft MCP server.",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		blockID := args[0]
-		if err := validateResourceID(blockID, "block ID"); err != nil {
-			return err
+		command := "blocks explore-themes"
+		if blockThemeType != "" {
+			command += " --type " + quoteMCPArg(blockThemeType)
 		}
+		return runMCPReadCommand(command)
+	},
+}
 
-		if isDryRun() {
-			return dryRunOutput("revert block", map[string]interface{}{
-				"id":     blockID,
-				"method": "POST",
-				"path":   fmt.Sprintf("/blocks/%s/revert", blockID),
-			})
-		}
+var blocksExploreWashiCmd = &cobra.Command{
+	Use:   "explore-washi",
+	Short: "Explore Craft washi styles through MCP",
+	Long:  "Explore Craft washi styles through the Craft MCP server.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMCPReadCommand("blocks explore-washi")
+	},
+}
 
-		client, err := getAPIClient()
-		if err != nil {
-			return err
+var blocksSearchUnsplashCmd = &cobra.Command{
+	Use:   "search-unsplash [query]",
+	Short: "Search Unsplash images through Craft MCP",
+	Long:  "Search Unsplash images through the Craft MCP server.",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		command := "blocks search-unsplash " + quoteMCPArg(args[0])
+		if blockUnsplashPage > 0 {
+			command += fmt.Sprintf(" --page %d", blockUnsplashPage)
 		}
-
-		block, err := client.RevertBlock(blockID)
-		if err != nil {
-			return err
-		}
-
-		if isQuiet() {
-			return nil
-		}
-
-		format := getOutputFormat()
-		if isJSONFormat(format) && block != nil {
-			return outputJSON(block)
-		}
-		fmt.Printf("Block %s reverted\n", blockID)
-		return nil
+		return runMCPReadCommand(command)
 	},
 }
 
@@ -438,8 +508,9 @@ var (
 )
 
 // stdoutIsTTY reports whether stdout is a terminal. Overridable for tests.
+var originalTerminal bool
 var stdoutIsTTY = func() bool {
-	return term.IsTerminal(int(os.Stdout.Fd()))
+	return originalTerminal || term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 var blocksImageCmd = &cobra.Command{
@@ -474,7 +545,7 @@ Examples:
 			return dryRunOutput("fetch block image", map[string]interface{}{
 				"id":     blockID,
 				"method": "GET",
-				"path":   fmt.Sprintf("/blocks/%s/image", blockID),
+				"path":   fmt.Sprintf("/blocks?id=%s&maxDepth=0", blockID),
 				"format": blockImageFormat,
 				"out":    blockImageOut,
 			})
@@ -496,7 +567,7 @@ Examples:
 		}
 
 		if blockImageOut != "" {
-			if err := os.WriteFile(blockImageOut, data, 0o644); err != nil {
+			if err := writeAtomicOutput(blockImageOut, data); err != nil {
 				return fmt.Errorf("failed to write %s: %w", blockImageOut, err)
 			}
 			if isQuiet() {
@@ -517,6 +588,73 @@ Examples:
 	},
 }
 
+var blocksRevertCmd = &cobra.Command{
+	Use:   "revert [block-id]",
+	Args:  cobra.MaximumNArgs(1),
+	Short: "Revert MCP block mutations",
+	Long: `Revert a prior MCP block mutation using revertInfo metadata. A positional ID selects the undocumented legacy REST route, which may be unavailable.
+
+Examples:
+  craft blocks revert --revert-info '{"operation":"add","blockIds":["..."],"expectedStamps":{}}'
+  craft blocks revert --revert-info-file revert.json --dry-run`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if len(args) == 1 {
+			if blockRevertInfo != "" || blockRevertInfoFile != "" || backendName == "mcp" {
+				return fmt.Errorf("use either a legacy REST block ID or MCP revert info")
+			}
+			blockID := args[0]
+			if err := validateResourceID(blockID, "block ID"); err != nil {
+				return err
+			}
+
+			if isDryRun() {
+				return dryRunOutput("revert block", map[string]interface{}{
+					"id":     blockID,
+					"method": "POST",
+					"path":   fmt.Sprintf("/blocks/%s/revert", blockID),
+				})
+			}
+
+			client, err := getAPIClient()
+			if err != nil {
+				return err
+			}
+
+			block, err := client.RevertBlock(blockID)
+			if err != nil {
+				return err
+			}
+
+			if isQuiet() {
+				return nil
+			}
+
+			format := getOutputFormat()
+			if isJSONFormat(format) && block != nil {
+				return outputJSON(block)
+			}
+			fmt.Printf("Block %s reverted\n", blockID)
+			return nil
+		}
+		payload, err := readRevertInfoPayload()
+		if err != nil {
+			return err
+		}
+		if isDryRun() {
+			return dryRunOutput("blocks revert", map[string]interface{}{"revertInfo": payload["revertInfo"]})
+		}
+		client, err := getMCPClient()
+		if err != nil {
+			return err
+		}
+		result, err := client.CallTool("blocks_revert", payload)
+		if err != nil {
+			return err
+		}
+		return outputRawJSON(result)
+	},
+}
+
 // ========== Helper Functions ==========
 
 // parseBlocksJSON parses a JSON string into a slice of block maps.
@@ -530,27 +668,98 @@ func parseBlocksJSON(jsonStr string) ([]map[string]interface{}, error) {
 	// Try array first
 	if jsonStr[0] == '[' {
 		var blocks []map[string]interface{}
-		if err := json.Unmarshal([]byte(jsonStr), &blocks); err != nil {
+		if err := decodeInputJSON([]byte(jsonStr), &blocks); err != nil {
 			return nil, fmt.Errorf("invalid JSON array: %w", err)
+		}
+		if len(blocks) == 0 {
+			return nil, fmt.Errorf("provide at least one block")
+		}
+		for _, block := range blocks {
+			if block == nil {
+				return nil, fmt.Errorf("blocks must be JSON objects")
+			}
 		}
 		return blocks, nil
 	}
 
 	// Try single object
 	var block map[string]interface{}
-	if err := json.Unmarshal([]byte(jsonStr), &block); err != nil {
+	if err := decodeInputJSON([]byte(jsonStr), &block); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block must be a JSON object")
 	}
 	return []map[string]interface{}{block}, nil
 }
 
 // parseBlocksFromStdin reads JSON block data from stdin.
 func parseBlocksFromStdin() ([]map[string]interface{}, error) {
-	data, err := io.ReadAll(os.Stdin)
+	data, err := readStructuredBytes(os.Stdin)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read stdin: %w", err)
 	}
 	return parseBlocksJSON(string(data))
+}
+
+func readBlocksInput(jsonPayload, jsonFile string, stdin bool) ([]map[string]interface{}, error) {
+	inputs := 0
+	if jsonPayload != "" {
+		inputs++
+	}
+	if jsonFile != "" {
+		inputs++
+	}
+	if stdin {
+		inputs++
+	}
+	if inputs > 1 {
+		return nil, fmt.Errorf("--json, --json-file, and --stdin are mutually exclusive")
+	}
+	switch {
+	case stdin:
+		return parseBlocksFromStdin()
+	case jsonFile != "":
+		data, err := readStructuredFile(jsonFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read JSON file: %w", err)
+		}
+		return parseBlocksJSON(string(data))
+	case jsonPayload != "":
+		blocks, err := parseBlocksJSON(jsonPayload)
+		if err != nil {
+			return nil, fmt.Errorf("%w. For apostrophes, quotes, or multi-block payloads, prefer --json-file or pipe JSON with --stdin", err)
+		}
+		return blocks, nil
+	default:
+		return nil, fmt.Errorf("provide --json, --json-file, or --stdin")
+	}
+}
+
+func normalizeAddBlocks(blocks []map[string]interface{}) {
+	for _, block := range blocks {
+		if _, ok := block["type"]; ok {
+			continue
+		}
+		block["type"] = inferAddBlockType(block)
+	}
+}
+
+func inferAddBlockType(block map[string]interface{}) string {
+	switch {
+	case block["tableFormatting"] != nil:
+		return "table"
+	case block["lineStyle"] != nil:
+		return "line"
+	case block["rawCode"] != nil || block["language"] != nil:
+		return "code"
+	case block["fileName"] != nil || block["blockLayout"] != nil:
+		return "file"
+	case block["title"] != nil || block["description"] != nil:
+		return "richUrl"
+	default:
+		return "text"
+	}
 }
 
 // buildAddPosition constructs the position map from command flags and args.
@@ -644,8 +853,62 @@ func addStylingToMap(cmd *cobra.Command, block map[string]interface{}) {
 	if cmd.Flags().Changed("color") {
 		block["color"] = blockColor
 	}
+	if cmd.Flags().Changed("color-dark") {
+		block["colorDark"] = blockColorDark
+	}
 	if cmd.Flags().Changed("font") {
 		block["font"] = blockFont
+	}
+	if cmd.Flags().Changed("theme-id") {
+		block["themeId"] = blockThemeID
+	}
+	if cmd.Flags().Changed("text-color") {
+		block["textColor"] = blockTextColor
+	}
+	if cmd.Flags().Changed("bg-color") {
+		block["bgColor"] = blockBGColor
+	}
+	if cmd.Flags().Changed("theme-color") {
+		block["themeColor"] = blockThemeColor
+	}
+	if cmd.Flags().Changed("cover-url") {
+		block["coverURL"] = blockCoverURL
+	}
+	if cmd.Flags().Changed("cover-crop") {
+		block["coverCrop"] = blockCoverCrop
+	}
+	if cmd.Flags().Changed("cover-attribution") {
+		block["coverAttribution"] = blockCoverAttribution
+	}
+	if cmd.Flags().Changed("page-width") {
+		block["pageWidth"] = blockPageWidth
+	}
+	if cmd.Flags().Changed("font-family") {
+		block["fontFamily"] = blockFontFamily
+	}
+	if cmd.Flags().Changed("backdrop-type") {
+		block["backdropType"] = blockBackdropType
+	}
+	if cmd.Flags().Changed("backdrop-color") {
+		block["backdropColor"] = blockBackdropColor
+	}
+	if cmd.Flags().Changed("backdrop-colors") {
+		block["backdropColors"] = blockBackdropColors
+	}
+	if cmd.Flags().Changed("backdrop-direction") {
+		block["backdropDirection"] = blockBackdropDirection
+	}
+	if cmd.Flags().Changed("backdrop-url") {
+		block["backdropURL"] = blockBackdropURL
+	}
+	if cmd.Flags().Changed("separator") {
+		block["separator"] = blockSeparator
+	}
+	if cmd.Flags().Changed("washi-pattern") {
+		block["washiPattern"] = blockWashiPattern
+	}
+	if cmd.Flags().Changed("washi-color") {
+		block["washiColor"] = blockWashiColor
 	}
 	if cmd.Flags().Changed("text-alignment") {
 		block["textAlignment"] = blockTextAlignment
@@ -705,17 +968,234 @@ func addStylingToMap(cmd *cobra.Command, block map[string]interface{}) {
 	}
 }
 
+func shouldUseMCPBlocks(cmd *cobra.Command) (bool, error) {
+	needsMCP := blockSaveRevert != "" || blockDiff
+	for _, flag := range []string{
+		"backdrop-type", "backdrop-color",
+		"backdrop-colors", "backdrop-direction", "backdrop-url", "separator",
+		"washi-pattern", "washi-color",
+	} {
+		if cmd.Flags().Changed(flag) {
+			needsMCP = true
+			break
+		}
+	}
+	if backendName == "mcp" || selectedMCPProfile() {
+		return true, nil
+	}
+	if needsMCP && backendName == "rest" {
+		return false, newCLIError("CAPABILITY_UNAVAILABLE", "operation requires MCP capabilities: blocks.style or blocks.revert")
+	}
+	if needsMCP {
+		return true, nil
+	}
+	return false, nil
+}
+
+func runMCPBlocksMutation(cmd *cobra.Command, action string, blocks []map[string]interface{}, position map[string]interface{}) error {
+	command, err := buildMCPBlocksCommand(action, blocks, position)
+	if err != nil {
+		return err
+	}
+	return runMCPWriteCommand(
+		"blocks "+action,
+		command,
+		[]string{"mcp", "write", "blocks.revert", "blocks.style"},
+		blockSaveRevert,
+		blockDiff,
+	)
+}
+
+func outputMCPMutationWithReview(client *craftmcp.Client, result json.RawMessage) error {
+	payload := map[string]interface{}{}
+	var decoded interface{}
+	if err := json.Unmarshal(result, &decoded); err != nil {
+		payload["result_raw"] = string(result)
+	} else {
+		payload["result"] = decoded
+	}
+	review, err := client.ReadResource("ui://craft/edit-review")
+	if err != nil {
+		payload["edit_review_error"] = err.Error()
+		return outputJSON(payload)
+	}
+	var decodedReview interface{}
+	if err := json.Unmarshal(review, &decodedReview); err != nil {
+		payload["edit_review_raw"] = string(review)
+	} else {
+		payload["edit_review"] = decodedReview
+	}
+	return outputJSON(payload)
+}
+
+func buildMCPBlocksCommand(action string, blocks []map[string]interface{}, position map[string]interface{}) (string, error) {
+	if len(blocks) != 1 {
+		return "", fmt.Errorf("--backend mcp currently accepts exactly one block per command")
+	}
+	block := blocks[0]
+	if _, ok := block["colorDark"]; ok {
+		return "", newCLIError("USER_ERROR", "colorDark/--color-dark is REST-only: MCP has no verified translation; use --backend rest")
+	}
+	for key, flag := range map[string]string{"pageWidth": "page-width", "fontFamily": "font-family"} {
+		if _, ok := block[key]; ok {
+			return "", newCLIError("USER_ERROR", fmt.Sprintf("%s/--%s is REST-only: MCP has no verified translation; use --backend rest", key, flag))
+		}
+	}
+	var parts []string
+	switch action {
+	case "add":
+		parts = []string{"blocks add"}
+		if pageID, _ := position["pageId"].(string); pageID != "" {
+			parts = append(parts, "--id", quoteMCPArg(pageID))
+		}
+		if siblingID, _ := position["siblingId"].(string); siblingID != "" {
+			parts = append(parts, "--siblingId", quoteMCPArg(siblingID))
+		}
+		if date, _ := position["date"].(string); date != "" {
+			parts = append(parts, "--date", quoteMCPArg(date))
+		}
+		if pos, _ := position["position"].(string); pos != "" {
+			parts = append(parts, "--position", quoteMCPArg(pos))
+		}
+	case "update":
+		id, _ := block["id"].(string)
+		if id == "" {
+			return "", fmt.Errorf("MCP block update requires an id")
+		}
+		parts = []string{"blocks update", "--id", quoteMCPArg(id)}
+	default:
+		return "", fmt.Errorf("unsupported MCP blocks action %q", action)
+	}
+	for _, flag := range mcpBlockFlagOrder() {
+		value, ok := block[flag.JSONKey]
+		if !ok {
+			continue
+		}
+		if flag.JSONKey == "id" || flag.JSONKey == "type" {
+			continue
+		}
+		parts = append(parts, "--"+flag.FlagName, quoteMCPArg(fmt.Sprint(value)))
+	}
+	return strings.Join(parts, " "), nil
+}
+
+type mcpBlockFlag struct {
+	JSONKey  string
+	FlagName string
+}
+
+func mcpBlockFlagOrder() []mcpBlockFlag {
+	return []mcpBlockFlag{
+		{"markdown", "markdown"},
+		{"textStyle", "text-style"},
+		{"listStyle", "list-style"},
+		{"color", "color"},
+		{"font", "font"},
+		{"themeId", "theme-id"},
+		{"textColor", "text-color"},
+		{"bgColor", "bg-color"},
+		{"themeColor", "theme-color"},
+		{"coverURL", "cover-url"},
+		{"coverCrop", "cover-crop"},
+		{"coverAttribution", "cover-attribution"},
+		{"backdropType", "backdrop-type"},
+		{"backdropColor", "backdrop-color"},
+		{"backdropColors", "backdrop-colors"},
+		{"backdropDirection", "backdrop-direction"},
+		{"backdropURL", "backdrop-url"},
+		{"separator", "separator"},
+		{"washiPattern", "washi-pattern"},
+		{"washiColor", "washi-color"},
+		{"textAlignment", "text-alignment"},
+		{"lineStyle", "line-style"},
+		{"language", "language"},
+		{"rawCode", "raw-code"},
+		{"url", "url"},
+		{"altText", "alt-text"},
+		{"fileName", "file-name"},
+		{"title", "title"},
+		{"description", "description"},
+		{"layout", "layout"},
+		{"blockLayout", "block-layout"},
+		{"cardLayout", "card-layout"},
+	}
+}
+
+func saveRevertInfo(raw json.RawMessage, path string) error {
+	if err := validateOutputPath(path, allowOutsideCWD); err != nil {
+		return err
+	}
+	var data interface{}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return fmt.Errorf("failed to decode MCP result for revertInfo: %w", err)
+	}
+	revertInfo, ok := findRevertInfo(data)
+	if !ok {
+		return fmt.Errorf("MCP result did not include revertInfo")
+	}
+	encoded, err := json.MarshalIndent(map[string]interface{}{"revertInfo": revertInfo}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(encoded, '\n'), 0644)
+}
+
+func findRevertInfo(value interface{}) (interface{}, bool) {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		if info, ok := v["revertInfo"]; ok {
+			return info, true
+		}
+		for _, child := range v {
+			if info, ok := findRevertInfo(child); ok {
+				return info, true
+			}
+		}
+	case []interface{}:
+		for _, child := range v {
+			if info, ok := findRevertInfo(child); ok {
+				return info, true
+			}
+		}
+	case string:
+		var parsed interface{}
+		if err := json.Unmarshal([]byte(v), &parsed); err == nil {
+			return findRevertInfo(parsed)
+		}
+	}
+	return nil, false
+}
+
 // registerStylingFlags adds all styling flags to a command.
 // includeType controls whether --type is registered (add yes, update no since type is immutable).
 func registerStylingFlags(cmd *cobra.Command, includeType bool) {
+	registerTableFlags(cmd)
 	if includeType {
-		cmd.Flags().StringVar(&blockType, "type", "text", "Block type: text, page, code, line, richUrl, image, file")
+		cmd.Flags().StringVar(&blockType, "type", "text", "Block type: text, page, table, code, line, richUrl, image, file")
 	}
 	cmd.Flags().StringVar(&blockTextStyle, "text-style", "", "Text style: h1, h2, h3, h4, caption, body, page, card")
 	cmd.Flags().StringVar(&blockListStyle, "list-style", "", "List style: none, bullet, numbered, task, toggle")
 	cmd.Flags().StringVar(&blockDecorations, "decorations", "", "Decorations (comma-separated): callout, quote")
-	cmd.Flags().StringVar(&blockColor, "color", "", "Block color as #RRGGBB hex (e.g. #ef052a)")
+	cmd.Flags().StringVar(&blockColor, "color", "", "Block color as #RRGGBB or #RRGGBBAA hex, or a '#light #dark' pair (e.g. #ef052a)")
+	cmd.Flags().StringVar(&blockColorDark, "color-dark", "", "Exact dark-mode color as #RRGGBB or #RRGGBBAA hex; requires --color without a pair (REST only)")
 	cmd.Flags().StringVar(&blockFont, "font", "", "Font: system, serif, mono, rounded")
+	cmd.Flags().StringVar(&blockThemeID, "theme-id", "", "Page theme ID (REST; MCP with review/revert)")
+	cmd.Flags().StringVar(&blockTextColor, "text-color", "", "Page text color")
+	cmd.Flags().StringVar(&blockBGColor, "bg-color", "", "Page background color")
+	cmd.Flags().StringVar(&blockThemeColor, "theme-color", "", "Page theme color")
+	cmd.Flags().StringVar(&blockCoverURL, "cover-url", "", "Page cover image URL")
+	cmd.Flags().StringVar(&blockCoverCrop, "cover-crop", "", "Page cover crop as a JSON object {x,y,width,height} (0-1); REST requires --cover-url")
+	cmd.Flags().StringVar(&blockCoverAttribution, "cover-attribution", "", "Page cover attribution text; REST requires --cover-url")
+	cmd.Flags().StringVar(&blockPageWidth, "page-width", "", "Page content width type (REST only)")
+	cmd.Flags().StringVar(&blockFontFamily, "font-family", "", "Page font family: system, system-serif, system-rounded, system-mono, sans-serif, serif, rounded, mono (REST only)")
+	cmd.Flags().StringVar(&blockBackdropType, "backdrop-type", "", "MCP backdrop type")
+	cmd.Flags().StringVar(&blockBackdropColor, "backdrop-color", "", "MCP backdrop color")
+	cmd.Flags().StringVar(&blockBackdropColors, "backdrop-colors", "", "MCP backdrop colors")
+	cmd.Flags().StringVar(&blockBackdropDirection, "backdrop-direction", "", "MCP backdrop direction")
+	cmd.Flags().StringVar(&blockBackdropURL, "backdrop-url", "", "MCP backdrop URL")
+	cmd.Flags().StringVar(&blockSeparator, "separator", "", "MCP page separator")
+	cmd.Flags().StringVar(&blockWashiPattern, "washi-pattern", "", "MCP washi pattern")
+	cmd.Flags().StringVar(&blockWashiColor, "washi-color", "", "MCP washi color")
 	cmd.Flags().StringVar(&blockTextAlignment, "text-alignment", "", "Text alignment: left, center, right, justify")
 	cmd.Flags().StringVar(&blockIndentationLevel, "indentation-level", "", "Indentation level: 0-5")
 	cmd.Flags().StringVar(&blockLineStyle, "line-style", "", "Line/divider style: strong, regular, light, extraLight, pageBreak")
@@ -739,7 +1219,7 @@ func init() {
 
 	blocksCmd.AddCommand(blocksGetCmd)
 	blocksGetCmd.Flags().StringVar(&blockDate, "date", "", "Daily note date (today, tomorrow, yesterday, YYYY-MM-DD)")
-	blocksGetCmd.Flags().IntVar(&blockDepth, "depth", -1, "Max depth (-1 for all, 0 for block only)")
+	blocksGetCmd.Flags().IntVar(&blockDepth, "depth", 2, "Max depth (-1 for all, 0 for block only)")
 	blocksGetCmd.Flags().BoolVar(&blockMetadata, "metadata", false, "Include metadata (created/modified info)")
 
 	blocksCmd.AddCommand(blocksAddCmd)
@@ -748,13 +1228,19 @@ func init() {
 	blocksAddCmd.Flags().StringVar(&blockSiblingID, "sibling", "", "Sibling block ID for relative positioning")
 	blocksAddCmd.Flags().StringVar(&blockDate, "date", "", "Daily note date (today, tomorrow, yesterday, YYYY-MM-DD)")
 	blocksAddCmd.Flags().StringVar(&blockJSON, "json", "", "Block(s) as JSON (array or single object)")
+	blocksAddCmd.Flags().StringVar(&blockJSONFile, "json-file", "", "Read block JSON from file")
 	blocksAddCmd.Flags().BoolVar(&blockStdin, "stdin", false, "Read block JSON from stdin")
+	blocksAddCmd.Flags().StringVar(&blockSaveRevert, "save-revert", "", "Save MCP revertInfo JSON to a file")
+	blocksAddCmd.Flags().BoolVar(&blockDiff, "diff", false, "Include MCP edit-review metadata in output when possible")
 	registerStylingFlags(blocksAddCmd, true)
 
 	blocksCmd.AddCommand(blocksUpdateCmd)
 	blocksUpdateCmd.Flags().StringVarP(&blockMarkdown, "markdown", "m", "", "New markdown content")
 	blocksUpdateCmd.Flags().StringVar(&blockJSON, "json", "", "Block(s) as JSON with \"id\" fields (array or single object)")
+	blocksUpdateCmd.Flags().StringVar(&blockJSONFile, "json-file", "", "Read block JSON from file")
 	blocksUpdateCmd.Flags().BoolVar(&blockStdin, "stdin", false, "Read block JSON from stdin")
+	blocksUpdateCmd.Flags().StringVar(&blockSaveRevert, "save-revert", "", "Save MCP revertInfo JSON to a file")
+	blocksUpdateCmd.Flags().BoolVar(&blockDiff, "diff", false, "Include MCP edit-review metadata in output when possible")
 	registerStylingFlags(blocksUpdateCmd, false)
 
 	blocksCmd.AddCommand(blocksDeleteCmd)
@@ -764,9 +1250,94 @@ func init() {
 	blocksMoveCmd.Flags().StringVarP(&blockPosition, "position", "p", "end", "Position: start, end")
 	blocksMoveCmd.MarkFlagRequired("to")
 
-	blocksCmd.AddCommand(blocksRevertCmd)
+	blocksCmd.AddCommand(blocksExploreThemesCmd)
+	blocksExploreThemesCmd.Flags().StringVar(&blockThemeType, "type", "", "Theme type filter")
+
+	blocksCmd.AddCommand(blocksExploreWashiCmd)
+
+	blocksCmd.AddCommand(blocksSearchUnsplashCmd)
+	blocksSearchUnsplashCmd.Flags().IntVar(&blockUnsplashPage, "page", 0, "Unsplash result page")
 
 	blocksCmd.AddCommand(blocksImageCmd)
 	blocksImageCmd.Flags().StringVar(&blockImageOut, "out", "", "Write image bytes to FILE (prints JSON envelope to stdout)")
 	blocksImageCmd.Flags().StringVar(&blockImageFormat, "image-format", "", "Preferred image format: png, jpeg, webp, gif (default: image/*)")
+	blocksCmd.AddCommand(blocksRevertCmd)
+	blocksRevertCmd.Flags().StringVar(&blockRevertInfo, "revert-info", "", "Revert info JSON object or wrapper with revertInfo")
+	blocksRevertCmd.Flags().StringVar(&blockRevertInfoFile, "revert-info-file", "", "Path to revert info JSON file")
+}
+
+func readRevertInfoPayload() (map[string]interface{}, error) {
+	if blockRevertInfo != "" && blockRevertInfoFile != "" {
+		return nil, fmt.Errorf("--revert-info and --revert-info-file are mutually exclusive")
+	}
+	input := blockRevertInfo
+	if blockRevertInfoFile != "" {
+		data, err := os.ReadFile(blockRevertInfoFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read revert info file: %w", err)
+		}
+		input = string(data)
+	}
+	if input == "" {
+		return nil, fmt.Errorf("--revert-info or --revert-info-file is required")
+	}
+	payload, err := parseJSONObject(input)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := payload["revertInfo"]; ok {
+		return payload, nil
+	}
+	return map[string]interface{}{"revertInfo": payload}, nil
+}
+
+// These flags have exact equivalents in the current REST Page Styling schema.
+var restFontFamilies = map[string]bool{
+	"system": true, "system-serif": true, "system-rounded": true, "system-mono": true,
+	"sans-serif": true, "serif": true, "rounded": true, "mono": true,
+}
+
+func applyRESTPageStyling(blocks []map[string]interface{}) error {
+	for _, block := range blocks {
+		style, _ := block["styling"].(map[string]interface{})
+		if style == nil {
+			style = map[string]interface{}{}
+		}
+		for from, to := range map[string]string{"themeId": "themeId", "textColor": "textColor", "bgColor": "backgroundColor", "themeColor": "themeColor", "pageWidth": "pageWidth", "fontFamily": "fontFamily"} {
+			if v, ok := block[from]; ok {
+				style[to] = v
+				delete(block, from)
+			}
+		}
+		if family, ok := style["fontFamily"].(string); ok && !restFontFamilies[family] {
+			return newCLIError("USER_ERROR", fmt.Sprintf("invalid --font-family %q; valid: system, system-serif, system-rounded, system-mono, sans-serif, serif, rounded, mono", family))
+		}
+		cover := map[string]interface{}{}
+		if v, ok := block["coverURL"]; ok {
+			cover["url"] = v
+			delete(block, "coverURL")
+		}
+		if v, ok := block["coverAttribution"]; ok {
+			cover["unsplashAttribution"] = v
+			delete(block, "coverAttribution")
+		}
+		if v, ok := block["coverCrop"]; ok {
+			var mask map[string]interface{}
+			if text, isText := v.(string); !isText || json.Unmarshal([]byte(text), &mask) != nil || mask == nil {
+				return newCLIError("USER_ERROR", "--cover-crop must be a JSON object such as {\"x\":0,\"y\":0,\"width\":1,\"height\":0.5}")
+			}
+			cover["cropMask"] = mask
+			delete(block, "coverCrop")
+		}
+		if len(cover) > 0 {
+			if cover["url"] == nil {
+				return newCLIError("USER_ERROR", "--cover-crop and --cover-attribution require --cover-url on REST: Craft's coverImage object requires url")
+			}
+			style["coverImage"] = cover
+		}
+		if len(style) > 0 {
+			block["styling"] = style
+		}
+	}
+	return nil
 }

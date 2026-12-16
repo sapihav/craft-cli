@@ -74,18 +74,14 @@ func TestCollectionsCreateCmd_DryRunPayload(t *testing.T) {
 		outputFormat = ""
 		quietMode = false
 		collectionDocumentID = ""
-		collectionCreateName = ""
-		collectionCreateDesc = ""
-		collectionCreateIcon = ""
+		collectionName = ""
 		collectionSchemaInput = ""
 	})
 
 	dryRun = true
 	outputFormat = "json"
 	collectionDocumentID = "doc-1"
-	collectionCreateName = "Tasks"
-	collectionCreateDesc = "all tasks"
-	collectionCreateIcon = "✅"
+	collectionName = "Tasks"
 	collectionSchemaInput = `{"properties":[]}`
 
 	out := captureStdout(t, func() {
@@ -100,26 +96,21 @@ func TestCollectionsCreateCmd_DryRunPayload(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing target: %v", got)
 	}
-	if target["method"] != "POST" || target["path"] != "/collections" {
-		t.Errorf("unexpected method/path: %+v", target)
-	}
-	if target["document_id"] != "doc-1" || target["name"] != "Tasks" || target["icon"] != "✅" {
-		t.Errorf("unexpected target fields: %+v", target)
-	}
-	if _, ok := target["schema"].(map[string]interface{}); !ok {
-		t.Errorf("expected schema map in target, got %T", target["schema"])
+	payload := target["payload"].(map[string]interface{})
+	if payload["position"].(map[string]interface{})["pageId"] != "doc-1" || payload["schema"].(map[string]interface{})["name"] != "Tasks" {
+		t.Fatalf("bad payload: %v", payload)
 	}
 }
 
 func TestCollectionsCreateCmd_RejectsBadDocID(t *testing.T) {
 	t.Cleanup(func() {
 		collectionDocumentID = ""
-		collectionCreateName = ""
+		collectionName = ""
 		dryRun = false
 	})
 
 	collectionDocumentID = "../etc/passwd"
-	collectionCreateName = "x"
+	collectionName = "x"
 	err := collectionsCreateCmd.RunE(collectionsCreateCmd, []string{})
 	if err == nil {
 		t.Fatal("expected validation error for bad document ID")
@@ -129,13 +120,13 @@ func TestCollectionsCreateCmd_RejectsBadDocID(t *testing.T) {
 func TestCollectionsCreateCmd_RejectsBadSchemaJSON(t *testing.T) {
 	t.Cleanup(func() {
 		collectionDocumentID = ""
-		collectionCreateName = ""
+		collectionName = ""
 		collectionSchemaInput = ""
 		dryRun = false
 	})
 
 	collectionDocumentID = "doc-1"
-	collectionCreateName = "x"
+	collectionName = "x"
 	collectionSchemaInput = `{"bad":`
 	err := collectionsCreateCmd.RunE(collectionsCreateCmd, []string{})
 	if err == nil || !strings.Contains(err.Error(), "invalid schema JSON") {
@@ -166,17 +157,11 @@ func TestCollectionsSchemaUpdateCmd_DryRunPayload(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing target: %v", got)
 	}
-	if target["method"] != "PUT" {
-		t.Errorf("expected method PUT, got %v", target["method"])
-	}
-	if target["path"] != "/collections/col-1/schema" {
-		t.Errorf("unexpected path: %v", target["path"])
-	}
 	if target["collection_id"] != "col-1" {
 		t.Errorf("unexpected collection_id: %v", target["collection_id"])
 	}
-	if _, ok := target["schema"].(map[string]interface{}); !ok {
-		t.Errorf("expected schema map, got %T", target["schema"])
+	if _, ok := target["payload"].(map[string]interface{})["schema"].(map[string]interface{}); !ok {
+		t.Errorf("expected schema map, got %T", target["payload"].(map[string]interface{})["schema"])
 	}
 }
 

@@ -6,6 +6,19 @@ Craft documents are **block-based**. Every piece of content — a paragraph, hea
 
 ---
 
+## Editing tables with REST
+
+Read the table with `craft blocks get TABLE_ID --depth 0`. Preserve all unchanged rows and inline markup when editing the Markdown. The update must omit read-only `rowIds`. Change formatting in a separate request. Creation accepts content and styles together.
+
+```bash
+craft blocks add PAGE_ID --type table --markdown $'| Name | Status |\n| --- | --- |\n| Ada | Open |' --header-row --dry-run
+craft blocks update TABLE_ID --markdown $'| Name | Status |\n| --- | --- |\n| Ada | Done |' --dry-run
+craft blocks update TABLE_ID --header-column --header-row=false --alternating-row-color '#EEEEEE #222222' --cell-fill '2,2=#FFEEAA' --column-width '2=33.33%' --dry-run
+craft blocks update TABLE_ID --clear-cell-fills 3,2 --cell-fill '4,1=clear' --alternating-row-color clear --column-width 2=auto --dry-run
+```
+
+Indices start at 1 and include headers. Repeat `--cell-fill` and `--column-width` for multiple changes. The rectangle starts at the top left and clears before individual fills apply. Colors accept six or eight hex digits per mode.
+
 ## How to Create Content
 
 There are two ways to add styled content to Craft documents:
@@ -55,7 +68,12 @@ markdown_add({
 ```bash
 craft blocks add PAGE_ID --markdown "# My Heading"
 craft blocks add PAGE_ID --markdown "<callout>An important note</callout>"
+craft blocks add PAGE_ID --json-file blocks.json
 ```
+
+For JSON payloads with apostrophes, quotes, or multiple blocks, prefer `--json-file` or `--stdin` instead of inline shell JSON. For `blocks add`, a JSON object with `markdown` but no `type` is treated as a text block.
+
+First-try CLI pattern for agents: use flags for simple one-block writes, `--json-file` for structured or multi-block inserts, and `--stdin` for generated payload streams. Do not wait for shell quoting or missing-type API errors before switching to file/stdin input.
 
 ### Positioning
 
@@ -82,6 +100,20 @@ blocks_update({
 })
 ```
 
+### Important: markdown replacement does not preserve block-only styling
+
+Whole-doc `craft update --mode replace` and markdown insertion paths are markdown-based. They are good for structural rewrites, headings, lists, callouts, captions, and inline markdown features that can be represented in markdown.
+
+Block-level JSON fields such as `color`, `font`, `textAlignment`, card layout, task state, media/embed fields, comments, revert anchors, and richer MCP style fields are not markdown syntax. If you replace the whole document as markdown, Craft deletes and recreates content blocks, so those block-only styles/state can be lost and block IDs will change.
+
+Do not use whole-doc replace on styled documents just to make text edits. Prefer `craft blocks update BLOCK_ID --markdown ...` or `blocks_update` for existing blocks; omitted block-only styling fields such as `color` and `font` are preserved on that block. The markdown also sets formatting and task state (`textStyle`, `listStyle`, `indentationLevel`, `taskInfo.state`) with parser defaults, and explicit JSON fields override parsed values, so for wording-only edits read the block first, resend those fields as needed and retain inline markup. Separator updates preserve an omitted `lineStyle`; supply `regular` explicitly to reset it. If a content edit creates new blocks, style only the changed/new blocks rather than rerunning a full styling pass.
+
+`craft update --mode replace --section "Heading"` uses a block-boundary delta replacement: only that section's top-level block range is deleted/reinserted, preserving IDs and styling outside the section. Styling inside the replaced section can still be lost because those section blocks are recreated. Section matching recognizes Craft-decorated headings such as `<callout>## Heading</callout>`, and replacement content may start with a decorated heading without duplicating the original heading.
+
+Similar destructive restyling traps: `craft clear`, delete/re-add, whole-doc markdown replacement, and broad MCP writes can invalidate saved block IDs, comments, revert payloads, and styling assumptions. Markdown round trips preserve markdown-native structures such as headings, lists, quotes, callouts, dividers, and code fences, but not all block JSON fields or MCP page/card styling. Page-level styling may survive because it is attached to the root page block, but content-block styling generally does not.
+
+Always send the original source/brand hex values in styling passes. Do not read Craft's stored adjusted color and feed that adjusted value back as the new source of truth.
+
 ---
 
 ## Block Types Overview
@@ -95,7 +127,7 @@ blocks_update({
 | `richUrl` | Smart link embed (YouTube, Figma, websites) | `url`, `title`, `description`, `layout` |
 | `image` | Image block | `url`, `altText`, `size`, `width` |
 | `file` | File attachment | `url`, `fileName`, `blockLayout` |
-| `table` | Table block | `rows` |
+| `table` | Table block | `markdown`, `tableFormatting` |
 | `whiteboard` | Embedded whiteboard | `url` |
 
 ---
@@ -476,7 +508,7 @@ A callout creates a highlighted background container.
 
 ### Decorations with Color
 
-Both quotes and callouts can have a `color` field (hex `#RRGGBB`) to tint the decoration:
+Both quotes and callouts can have a `color` field (hex `#RRGGBB`) to tint the decoration. Craft may store a nearby adjusted color rather than the exact input hex.
 
 **Purple quote with caption style:**
 ```json
@@ -536,7 +568,7 @@ markdown_add({
 
 ### Key Point
 
-Decorations, text styles, and colors can all be combined on a single block. A callout can contain an h1, be colored green, and use a serif font — all at once.
+Decorations, text styles, and colors can all be combined on a single block. A callout can contain an h1, be colored green, and use a serif font all at once.
 
 ---
 
@@ -569,7 +601,7 @@ The `textAlignment` field controls horizontal alignment. When omitted, text is l
 
 ## 8. Block Colors
 
-Any text block can have a `color` field with a `#RRGGBB` hex value. This changes the text color of the entire block.
+Text blocks can accept a `color` field with a `#RRGGBB` or `#RRGGBBAA` hex value, or a `"#light #dark"` pair. An optional `colorDark` field (`--color-dark`, REST only) sets the exact dark-mode hex; it requires `color` without a pair. Without `colorDark`, Craft may store an adjusted value for readability and palette compatibility, with a dark-mode variant generated by Craft. To reproduce an existing block exactly, copy both `color` and `colorDark` from a read. Treat this as Craft server behavior: the CLI sends your hex, but `GET /blocks` may return a nearby Craft-adjusted color.
 
 ### Common Craft Colors
 
@@ -603,6 +635,8 @@ Colors can be combined with any other styling (alignment, font, decorations):
   "markdown": "Blue serif justified text"
 }
 ```
+
+For brand-sensitive styling, keep the brand hexes in your source data and resend those original values when reapplying styles. Do not repeatedly reuse the adjusted value returned by Craft, because repeated writes can drift through Craft's color normalization.
 
 ---
 
@@ -931,6 +965,8 @@ For square card: `<page textStyle="card" cardLayout="square">`
 
 Image blocks reference a URL. They can be uploaded images (hosted by Craft) or external URLs.
 
+Craft `r.craft.do` short links can expire or be auth-gated even when the image still renders in the Craft app. Before inserting a markdown image through MCP, validate the URL with `craft images view URL`. If the URL cannot resolve, export the image to a local file and use `craft upload FILE --page PAGE_ID` or `craft upload FILE --sibling BLOCK_ID --position after` so Craft receives the binary asset.
+
 ### JSON Example
 
 ```json
@@ -1056,7 +1092,8 @@ Here is a complete document structure combining many features:
 | `textStyle` | string | `h1`, `h2`, `h3`, `h4`, `page`, `card`, `caption` | text, page |
 | `listStyle` | string | `none`, `bullet`, `numbered`, `task`, `toggle` | text |
 | `decorations` | string[] | `callout`, `quote` | text |
-| `color` | string | `#RRGGBB` hex | text |
+| `color` | string | `#RRGGBB`, `#RRGGBBAA`, or `#light #dark` | text |
+| `colorDark` | string | `#RRGGBB` or `#RRGGBBAA`; requires `color` | text |
 | `font` | string | `system`, `serif`, `mono`, `rounded` | text |
 | `textAlignment` | string | `left`, `center`, `right`, `justify` | text |
 | `indentationLevel` | int | `0` - `5` | text |

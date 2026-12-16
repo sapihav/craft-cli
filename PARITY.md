@@ -1,4 +1,16 @@
-# Craft Capability Parity Matrix
+# December 16, 2026 API review
+
+The live [Craft REST documentation](https://connect.craft.do/api-docs) matched the checked-in full-space OpenAPI snapshot. Run `python3 scripts/craft_contract.py --check` to compare again. Use `craft schema` for the current CLI inventory. The older matrix below describes the April fork only.
+
+- [Craft 3.7.4](https://www.craft.do/blog/craft-update-3-7-4) displays rich tasks. Use `tasks get ID --include-block` to inspect source formatting, `tasks update ID --markdown ...` for content and `blocks update ID` for styling. Single-task reads use the documented block query. Use task lists for location data.
+- The [table examples](docs/llm/styling-and-markdown.md#editing-tables-with-rest) cover header styling, fills, striping and column widths. Table content and formatting updates are separate API operations.
+- Collection creation uses `position.pageId` and `schema.name`. The old speculative `--icon` and `--description` creation flags have no corresponding fields in the current REST contract and were removed. Both creation and schema updates accept `--schema @file`.
+- Image downloads use the block query and its asset URL. The positional REST revert remains a legacy compatibility option with no documented endpoint. For supported undo, capture MCP revert info when writing.
+- The full-space REST schema exposes no commands for [starring pages, folders and views or controlling text selection](https://www.craft.do/blog/craft-update-3-7-3), inviting Space Guests or invoking the native share sheet. MCP capabilities depend on the connection. Inspect them with `craft mcp tools`.
+
+---
+
+# Historical April capability matrix
 
 Last audited: 2026-04-26 (M3 shipped; published-artifact smoke clean: brew formula `sapihav/tap/craft-cli` v1.10.4 — `version`, `--help`, `schema` all pass)
 

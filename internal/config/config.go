@@ -15,15 +15,21 @@ const (
 
 // Profile represents a named API configuration
 type Profile struct {
-	URL    string `json:"url"`
-	APIKey string `json:"api_key,omitempty"`
+	Type          string `json:"type,omitempty"` // rest or mcp; empty means rest for legacy profiles
+	URL           string `json:"url,omitempty"`
+	MCPURL        string `json:"mcp_url,omitempty"`
+	APIKey        string `json:"api_key,omitempty"`
+	AccessMode    string `json:"access_mode,omitempty"`    // public or api_key
+	Permission    string `json:"permission,omitempty"`     // read-only, write-only, read-write
+	DocumentScope string `json:"document_scope,omitempty"` // all-documents, selected-documents, daily-notes, connection-defined
 }
 
 // Config represents the application configuration
 type Config struct {
-	DefaultFormat string             `json:"default_format"`
-	ActiveProfile string             `json:"active_profile,omitempty"`
-	Profiles      map[string]Profile `json:"profiles,omitempty"`
+	CredentialStore string             `json:"credential_store,omitempty"`
+	DefaultFormat   string             `json:"default_format"`
+	ActiveProfile   string             `json:"active_profile,omitempty"`
+	Profiles        map[string]Profile `json:"profiles,omitempty"`
 }
 
 // Manager handles configuration operations
@@ -39,7 +45,10 @@ func NewManager() (*Manager, error) {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
 
-	configDir := filepath.Join(homeDir, ConfigDirName)
+	configDir := os.Getenv("CRAFT_CONFIG_DIR")
+	if configDir == "" {
+		configDir = filepath.Join(homeDir, ConfigDirName)
+	}
 	configPath := filepath.Join(configDir, ConfigFileName)
 
 	return &Manager{
@@ -74,6 +83,23 @@ func (m *Manager) Load() (*Config, error) {
 		cfg.Profiles = make(map[string]Profile)
 	}
 
+	credentials, err := m.readCredentials(cfg.CredentialStore)
+	if err != nil {
+		return nil, err
+	}
+	for name, profile := range cfg.Profiles {
+		secret := credentials[name]
+		if profile.URL == "" {
+			profile.URL = secret.URL
+		}
+		if profile.MCPURL == "" {
+			profile.MCPURL = secret.MCPURL
+		}
+		if profile.APIKey == "" {
+			profile.APIKey = secret.APIKey
+		}
+		cfg.Profiles[name] = profile
+	}
 	return &cfg, nil
 }
 
@@ -84,15 +110,39 @@ func (m *Manager) Save(cfg *Config) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	// Publish a new credential generation, then atomically point metadata at it.
+	// A failed config write leaves the old generation intact and readable.
+	clean := *cfg
+	clean.Profiles = make(map[string]Profile, len(cfg.Profiles))
+	current := map[string]credential{}
+	for name, profile := range cfg.Profiles {
+		current[name] = credential{URL: profile.URL, MCPURL: profile.MCPURL, APIKey: profile.APIKey}
+		profile.URL, profile.MCPURL, profile.APIKey = "", "", ""
+		clean.Profiles[name] = profile
+	}
+	f, err := os.CreateTemp(m.configDir, "credentials-*.json")
 	if err != nil {
-		return fmt.Errorf("failed to marshal config: %w", err)
+		return err
 	}
-
-	if err := os.WriteFile(m.configPath, data, 0600); err != nil {
-		return fmt.Errorf("failed to write config file: %w", err)
+	credentialPath := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(credentialPath)
+		return err
 	}
-
+	clean.CredentialStore = filepath.Base(credentialPath)
+	if err := writePrivateJSON(credentialPath, current); err != nil {
+		os.Remove(credentialPath)
+		return err
+	}
+	if err := writePrivateJSON(m.configPath, &clean); err != nil {
+		os.Remove(credentialPath)
+		return err
+	}
+	oldStore := cfg.CredentialStore
+	cfg.CredentialStore = clean.CredentialStore
+	if oldStore != "" && oldStore != clean.CredentialStore {
+		_ = os.Remove(filepath.Join(m.configDir, oldStore))
+	}
 	return nil
 }
 
@@ -103,12 +153,62 @@ func (m *Manager) AddProfile(name, url string) error {
 
 // AddProfileWithKey adds or updates a named profile with an optional API key
 func (m *Manager) AddProfileWithKey(name, url, apiKey string) error {
+	return m.AddRESTProfile(name, url, apiKey, "", "", "")
+}
+
+// AddRESTProfile adds or updates a REST API profile.
+func (m *Manager) AddRESTProfile(name, url, apiKey, accessMode, permission, documentScope string) error {
 	cfg, err := m.Load()
 	if err != nil {
 		return err
 	}
 
-	cfg.Profiles[name] = Profile{URL: url, APIKey: apiKey}
+	if accessMode == "" {
+		if apiKey != "" {
+			accessMode = "api-key"
+		} else {
+			accessMode = "public"
+		}
+	}
+
+	cfg.Profiles[name] = Profile{
+		Type:          "rest",
+		URL:           url,
+		APIKey:        apiKey,
+		AccessMode:    accessMode,
+		Permission:    permission,
+		DocumentScope: documentScope,
+	}
+
+	// If this is the first profile, make it active
+	if len(cfg.Profiles) == 1 {
+		cfg.ActiveProfile = name
+	}
+
+	return m.Save(cfg)
+}
+
+// AddMCPProfile adds or updates a Craft MCP profile.
+func (m *Manager) AddMCPProfile(name, mcpURL, accessMode, permission, documentScope string) error {
+	cfg, err := m.Load()
+	if err != nil {
+		return err
+	}
+
+	if accessMode == "" {
+		accessMode = "public"
+	}
+	if documentScope == "" {
+		documentScope = "connection-defined"
+	}
+
+	cfg.Profiles[name] = Profile{
+		Type:          "mcp",
+		MCPURL:        mcpURL,
+		AccessMode:    accessMode,
+		Permission:    permission,
+		DocumentScope: documentScope,
+	}
 
 	// If this is the first profile, make it active
 	if len(cfg.Profiles) == 1 {
@@ -161,13 +261,18 @@ func (m *Manager) ListProfiles() ([]ProfileInfo, error) {
 		return nil, err
 	}
 
-	var profiles []ProfileInfo
+	profiles := make([]ProfileInfo, 0)
 	for name, profile := range cfg.Profiles {
 		profiles = append(profiles, ProfileInfo{
-			Name:      name,
-			URL:       profile.URL,
-			Active:    name == cfg.ActiveProfile,
-			HasAPIKey: profile.APIKey != "",
+			Name:          name,
+			Type:          profile.TypeOrDefault(),
+			URL:           profile.URL,
+			MCPURL:        profile.MCPURL,
+			Active:        name == cfg.ActiveProfile,
+			HasAPIKey:     profile.APIKey != "",
+			AccessMode:    profile.AccessMode,
+			Permission:    profile.Permission,
+			DocumentScope: profile.DocumentScope,
 		})
 	}
 
@@ -181,10 +286,52 @@ func (m *Manager) ListProfiles() ([]ProfileInfo, error) {
 
 // ProfileInfo contains profile details for display
 type ProfileInfo struct {
-	Name      string
-	URL       string
-	Active    bool
-	HasAPIKey bool
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	URL           string `json:"url,omitempty"`
+	MCPURL        string `json:"mcp_url,omitempty"`
+	Active        bool   `json:"active"`
+	HasAPIKey     bool   `json:"has_api_key"`
+	AccessMode    string `json:"access_mode,omitempty"`
+	Permission    string `json:"permission,omitempty"`
+	DocumentScope string `json:"document_scope,omitempty"`
+}
+
+// TypeOrDefault returns the profile type, defaulting legacy profiles to REST.
+func (p Profile) TypeOrDefault() string {
+	if p.Type == "" {
+		return "rest"
+	}
+	return p.Type
+}
+
+// GetProfile returns a named profile.
+func (m *Manager) GetProfile(name string) (Profile, error) {
+	cfg, err := m.Load()
+	if err != nil {
+		return Profile{}, err
+	}
+	profile, exists := cfg.Profiles[name]
+	if !exists {
+		return Profile{}, fmt.Errorf("profile '%s' not found", name)
+	}
+	return profile, nil
+}
+
+// GetActiveProfile returns the active profile.
+func (m *Manager) GetActiveProfile() (Profile, error) {
+	cfg, err := m.Load()
+	if err != nil {
+		return Profile{}, err
+	}
+	if cfg.ActiveProfile == "" {
+		return Profile{}, fmt.Errorf("no active profile. Run 'craft config add <name> <url>' first")
+	}
+	profile, exists := cfg.Profiles[cfg.ActiveProfile]
+	if !exists {
+		return Profile{}, fmt.Errorf("active profile '%s' not found. Run 'craft config add <name> <url>' first", cfg.ActiveProfile)
+	}
+	return profile, nil
 }
 
 // GetActiveURL returns the URL of the active profile
@@ -201,6 +348,9 @@ func (m *Manager) GetActiveURL() (string, error) {
 	profile, exists := cfg.Profiles[cfg.ActiveProfile]
 	if !exists {
 		return "", fmt.Errorf("active profile '%s' not found. Run 'craft config add <name> <url>' first", cfg.ActiveProfile)
+	}
+	if profile.TypeOrDefault() != "rest" {
+		return "", fmt.Errorf("active profile '%s' is not a REST profile", cfg.ActiveProfile)
 	}
 
 	return profile.URL, nil
@@ -221,11 +371,28 @@ func (m *Manager) GetActiveAPIKey() (string, error) {
 	if !exists {
 		return "", nil
 	}
+	if profile.TypeOrDefault() != "rest" {
+		return "", nil
+	}
 
 	return profile.APIKey, nil
 }
 
-// SetDefaultFormat sets the default output format
+// Reset clears the configuration
+func (m *Manager) Reset() error {
+	paths, err := filepath.Glob(filepath.Join(m.configDir, "credentials-*.json"))
+	if err != nil {
+		return err
+	}
+	paths = append(paths, m.configPath)
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove configuration: %w", err)
+		}
+	}
+	return nil
+}
+
 func (m *Manager) SetDefaultFormat(format string) error {
 	cfg, err := m.Load()
 	if err != nil {
@@ -233,12 +400,4 @@ func (m *Manager) SetDefaultFormat(format string) error {
 	}
 	cfg.DefaultFormat = format
 	return m.Save(cfg)
-}
-
-// Reset clears the configuration
-func (m *Manager) Reset() error {
-	if err := os.RemoveAll(m.configPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove config file: %w", err)
-	}
-	return nil
 }

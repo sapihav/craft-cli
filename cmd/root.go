@@ -2,8 +2,12 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	craftmcp "github.com/ashrafali/craft-cli/internal/mcp"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/ashrafali/craft-cli/internal/api"
 	"github.com/ashrafali/craft-cli/internal/config"
@@ -19,22 +23,45 @@ const (
 )
 
 var (
-	apiURL       string
-	apiKey       string
-	outputFormat string
-	cfgManager   *config.Manager
-	version      = "1.9.0"
+	requestTimeout time.Duration
+	apiKeyEnv      string
+	apiURL         string
+	apiKey         string
+	mcpURL         string
+	profileName    string
+	backendName    string
+	outputFormat   string
+	deliverTarget  string
+	transformExpr  string
+	dataSource     string
+	cfgManager     *config.Manager
+	version        = "3.2.0-dev"
 
 	// Global flags for LLM/scripting friendliness
-	quietMode  bool
-	jsonErrors bool
-	outputOnly string
-	noHeaders  bool
-	rawOutput  bool
-	idOnly     bool
-	dryRun     bool
-	yesFlag    bool
+	quietMode      bool
+	jsonErrors     bool
+	outputOnly     string
+	noHeaders      bool
+	rawOutput      bool
+	idOnly         bool
+	dryRun         bool
+	yesFlag        bool
+	requestSchema  bool
+	responseSchema bool
 )
+
+type cliCodeError struct {
+	Code    string
+	Message string
+}
+
+func (e *cliCodeError) Error() string {
+	return e.Message
+}
+
+func newCLIError(code, message string) error {
+	return &cliCodeError{Code: code, Message: message}
+}
 
 // rootCmd represents the base command
 var rootCmd = &cobra.Command{
@@ -46,22 +73,36 @@ Fast, token-efficient, and built for LLM/agent integration.
 Output is JSON by default for easy parsing. Use --format for alternatives.
 Use --quiet to suppress status messages for cleaner piping.
 Use --json-errors for machine-readable error output.`,
-	SilenceUsage:  true,
-	SilenceErrors: true,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// Skip update check for upgrade, version, and help commands
-		cmdName := cmd.Name()
-		if cmdName == "upgrade" || cmdName == "version" || cmdName == "help" || cmdName == "completion" {
-			return
-		}
-		// Check for updates in background (non-blocking)
-		go notifyUpdateAvailable()
-	},
+	SilenceUsage:      true,
+	SilenceErrors:     true,
+	PersistentPreRunE: commandPreflight,
 }
 
 // Execute runs the root command
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	if handled, err := inspectSchemaArgs(os.Args[1:]); handled {
+		if err != nil {
+			handleError(err)
+		}
+		return
+	}
+
+	if c, flags, err := rootCmd.Find(os.Args[1:]); err == nil && c == schemaCmd {
+		c.InitDefaultHelpFlag()
+		if err := c.ParseFlags(flags); err != nil {
+			handleError(err)
+			return
+		}
+		if help, _ := c.Flags().GetBool("help"); help {
+			c.Help()
+			return
+		}
+		if err := c.RunE(c, c.Flags().Args()); err != nil {
+			handleError(err)
+		}
+		return
+	}
+	if err := executeCaptured(); err != nil {
 		handleError(err)
 	}
 }
@@ -103,13 +144,21 @@ Use "{{.CommandPath}} [command] --help" for more information about a command.{{e
 Documentation:
   Full docs:        https://github.com/sapihav/craft-cli
   Report issues:    https://github.com/sapihav/craft-cli/issues
-  Craft API docs:   https://support.craft.do/hc/en-us/articles/23702897811612
+  Craft API docs:   https://connect.craft.do/api-docs
 `)
 
+	rootCmd.PersistentFlags().DurationVar(&requestTimeout, "timeout", 30*time.Second, "HTTP request timeout (for example 10s)")
+	rootCmd.PersistentFlags().StringVar(&apiKeyEnv, "api-key-env", "", "Environment variable containing the API key")
 	// API and format flags
 	rootCmd.PersistentFlags().StringVar(&apiURL, "api-url", "", "Craft API URL (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&apiKey, "api-key", "", "API key for authentication (overrides config)")
-	rootCmd.PersistentFlags().StringVar(&outputFormat, "format", "", "Output format (json, compact=legacy JSON, table, markdown)")
+	rootCmd.PersistentFlags().StringVar(&mcpURL, "mcp-url", "", "Craft MCP URL (overrides CRAFT_MCP_URL)")
+	rootCmd.PersistentFlags().StringVar(&profileName, "profile", "", "Named profile to use for this command")
+	rootCmd.PersistentFlags().StringVar(&backendName, "backend", "auto", "Backend preference: auto, rest, mcp, or local")
+	rootCmd.PersistentFlags().StringVar(&outputFormat, "format", "", "Output format (json, compact=legacy JSON, table, markdown, raw, jsonl, yaml)")
+	rootCmd.PersistentFlags().StringVar(&deliverTarget, "deliver", "", "Deliver output to stdout or file:<path> (atomic file writes)")
+	rootCmd.PersistentFlags().StringVar(&transformExpr, "transform", "", "Extract a field/projection from structured output")
+	rootCmd.PersistentFlags().StringVar(&dataSource, "data-source", "", "Data source preference: local, live, or auto")
 
 	// LLM/scripting friendly flags
 	rootCmd.PersistentFlags().BoolVarP(&quietMode, "quiet", "q", false, "Suppress status messages, output data only")
@@ -120,6 +169,8 @@ Documentation:
 	rootCmd.PersistentFlags().BoolVar(&idOnly, "id-only", false, "Output only document IDs (shorthand for --output-only id)")
 	rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "Show what would happen without making changes")
 	rootCmd.PersistentFlags().BoolVarP(&yesFlag, "yes", "y", false, "Skip confirmation prompts")
+	rootCmd.PersistentFlags().BoolVar(&requestSchema, "request-schema", false, "Print request JSON Schema for supported commands")
+	rootCmd.PersistentFlags().BoolVar(&responseSchema, "response-schema", false, "Print response JSON Schema for supported commands")
 }
 
 func initConfig() {
@@ -133,52 +184,52 @@ func initConfig() {
 
 // getAPIClient returns a configured API client
 func getAPIClient() (*api.Client, error) {
-	url := apiURL
-	if url == "" {
-		var err error
-		url, err = cfgManager.GetActiveURL()
-		if err != nil {
-			// Check if this is first run and offer setup
-			if checkFirstRun() {
-				// User went through setup, try again
-				url, err = cfgManager.GetActiveURL()
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				return nil, err
+	if backendName == "mcp" || backendName == "local" {
+		return nil, newCLIError("CAPABILITY_UNAVAILABLE", "this command has no adapter for the selected backend; use --backend rest or craft mcp call for verified MCP commands")
+	}
+	url, key, _, err := resolveREST()
+	if err != nil {
+		return nil, err
+	}
+
+	responseBackend = "rest"
+	if err := api.ValidateBaseURL(url); err != nil {
+		return nil, err
+	}
+	client := api.NewClientWithKey(url, key)
+	client.SetTimeout(requestTimeout)
+	client.ObserveResponse = func(data []byte) { lastRESTResponse = append([]byte(nil), data...) }
+	if isDryRun() {
+		client.BeforeWrite = func(method, path string, payload interface{}) error {
+			if err := dryRunOutput(method+" "+path, map[string]interface{}{"payload": payload, "reversible": false}); err != nil {
+				return err
 			}
+			return errPreviewComplete
 		}
 	}
-
-	// Get API key: flag > env var > config > empty
-	key := apiKey
-	if key == "" {
-		key = os.Getenv("CRAFT_API_KEY")
-	}
-	if key == "" {
-		var err error
-		key, err = cfgManager.GetActiveAPIKey()
-		if err != nil {
-			key = ""
+	client.ObserveWrite = func(data []byte) {
+		if json.Valid(data) {
+			writeResponses = append(writeResponses, append(json.RawMessage(nil), data...))
 		}
 	}
-
-	if key != "" {
-		return api.NewClientWithKey(url, key)
-	}
-	return api.NewClient(url)
+	return client, nil
 }
 
 // getOutputFormat returns the output format to use
 func getOutputFormat() string {
+	if outputFormat == "md" {
+		return "markdown"
+	}
+	if outputFormat == "jsonl" || outputFormat == "yaml" || outputFormat == "raw" {
+		return "json"
+	}
 	if outputFormat != "" {
-		if outputFormat == "md" {
-			return "markdown"
-		}
 		return outputFormat
 	}
 
+	if cfgManager == nil {
+		return "json"
+	}
 	cfg, err := cfgManager.Load()
 	if err != nil {
 		return "json"
@@ -200,18 +251,38 @@ func printStatus(format string, args ...interface{}) {
 
 // handleError handles errors with appropriate exit codes and formatting
 func handleError(err error) {
-	if jsonErrors {
+	if jsonErrors || (outputFormat != "table" && outputFormat != "markdown" && outputFormat != "rich") {
 		code := categorizeError(err)
 		errObj := map[string]interface{}{
-			"error": err.Error(),
-			"code":  code,
+			"error":     err.Error(),
+			"message":   err.Error(),
+			"retryable": code == "RATE_LIMIT" || code == "API_ERROR",
+			"code":      code,
 		}
 		if hint := errorHint(code); hint != "" {
 			errObj["hint"] = hint
 		}
+		var toolErr *craftmcp.ToolError
+		if errors.As(err, &toolErr) {
+			errObj["details"] = toolErr.Result
+		}
+		var httpErr *craftmcp.HTTPError
+		if errors.As(err, &httpErr) {
+			errObj["status"] = httpErr.Status
+			errObj["details"] = httpErr.Headers
+		}
 		if apiErr, ok := err.(*api.APIError); ok {
 			errObj["status"] = apiErr.StatusCode
+			errObj["details"] = apiErr.Headers
 		}
+		details := map[string]interface{}{"kind": strings.ToLower(code), "message": err.Error(), "retryable": errObj["retryable"]}
+		if h, ok := errObj["hint"]; ok {
+			details["hint"] = h
+		}
+		if d, ok := errObj["details"]; ok {
+			details["details"] = d
+		}
+		errObj["error"] = details
 		json.NewEncoder(os.Stderr).Encode(errObj)
 	} else {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -223,7 +294,7 @@ func handleError(err error) {
 	switch categorizeError(err) {
 	case "CONFIG_ERROR":
 		os.Exit(ExitConfigError)
-	case "API_ERROR":
+	case "API_ERROR", "API_TIMEOUT", "MCP_TOOL_ERROR", "PARTIAL_FAILURE", "RATE_LIMIT", "AUTH_ERROR", "PERMISSION_DENIED", "NOT_FOUND", "PAYLOAD_TOO_LARGE":
 		os.Exit(ExitAPIError)
 	default:
 		os.Exit(ExitUserError)
@@ -232,7 +303,22 @@ func handleError(err error) {
 
 // categorizeError returns an error category for JSON output
 func categorizeError(err error) string {
+	var httpErr *craftmcp.HTTPError
+	if errors.As(err, &httpErr) {
+		return categorizeError(&api.APIError{StatusCode: httpErr.Status, Message: httpErr.Message})
+	}
+	var toolErr *craftmcp.ToolError
+	var rpcErr *craftmcp.Error
+	if errors.As(err, &toolErr) || errors.As(err, &rpcErr) {
+		return "MCP_TOOL_ERROR"
+	}
+	if coded, ok := err.(*cliCodeError); ok {
+		return coded.Code
+	}
 	if apiErr, ok := err.(*api.APIError); ok {
+		if apiErr.Err == "partial_failure" {
+			return "PARTIAL_FAILURE"
+		}
 		switch apiErr.StatusCode {
 		case 401:
 			return "AUTH_ERROR"
@@ -252,21 +338,23 @@ func categorizeError(err error) string {
 		}
 	}
 
-	errStr := err.Error()
+	errStr := strings.ToLower(err.Error())
 	switch {
-	case contains(errStr, "no active profile"), contains(errStr, "config"):
+	case strings.Contains(errStr, "no active profile"), strings.Contains(errStr, "config"):
 		return "CONFIG_ERROR"
-	case contains(errStr, "authentication"), contains(errStr, "unauthorized"):
+	case strings.Contains(errStr, "authentication"), strings.Contains(errStr, "unauthorized"):
 		return "AUTH_ERROR"
-	case contains(errStr, "permission denied"):
+	case strings.Contains(errStr, "permission denied"):
 		return "PERMISSION_DENIED"
-	case contains(errStr, "not found"):
+	case strings.Contains(errStr, "not found"):
 		return "NOT_FOUND"
-	case contains(errStr, "rate limit"):
+	case strings.Contains(errStr, "rate limit"):
 		return "RATE_LIMIT"
-	case contains(errStr, "request entity too large"), contains(errStr, "entity too large"), contains(errStr, "payload too large"), contains(errStr, "413"):
+	case strings.Contains(errStr, "context deadline exceeded"), strings.Contains(errStr, "client.timeout"), strings.Contains(errStr, "timeout exceeded"), strings.Contains(errStr, "i/o timeout"):
+		return "API_TIMEOUT"
+	case strings.Contains(errStr, "request entity too large"), strings.Contains(errStr, "entity too large"), strings.Contains(errStr, "payload too large"), strings.Contains(errStr, "413"):
 		return "PAYLOAD_TOO_LARGE"
-	case contains(errStr, "server"), contains(errStr, "500"):
+	case strings.Contains(errStr, "server"), strings.Contains(errStr, "500"), strings.Contains(errStr, "request failed"):
 		return "API_ERROR"
 	default:
 		return "USER_ERROR"
@@ -280,7 +368,7 @@ func errorHint(code string) string {
 	case "PERMISSION_DENIED":
 		return "Check link permissions in Craft. Use 'craft info --test-permissions'. (not retryable)"
 	case "AUTH_ERROR":
-		return "Check API key. Use --api-key flag or 'craft config add'. (not retryable)"
+		return "Check API key. Prefer profiles add-rest --api-key-env CRAFT_API_KEY. (not retryable)"
 	case "CONFIG_ERROR":
 		return "Run 'craft config list' or 'craft setup' to reconfigure. (not retryable)"
 	case "NOT_FOUND":
@@ -289,24 +377,23 @@ func errorHint(code string) string {
 		return "Wait and retry. The API limits request frequency. (retryable)"
 	case "API_ERROR":
 		return "Server error. Retry in a few seconds. If persistent, check Craft status. (retryable)"
+	case "API_TIMEOUT":
+		return "Network timeout while waiting for Craft. For writes, the server may still have applied the change; verify with repeated reads or search before retrying to avoid duplicates. For reads, wait and retry. (retryable)"
+	case "CAPABILITY_UNAVAILABLE":
+		return "This operation requires MCP-only capabilities. Ask the user for a Craft MCP URL if none is configured, then run 'craft config add-mcp <name> --mcp-url URL', verify with 'craft profiles test <name>', and retry with --profile <name> or --backend mcp. (not retryable)"
+	case "BACKEND_REQUIRED":
+		return "Select a compatible backend/profile. For MCP-only features, use --backend mcp with --mcp-url/CRAFT_MCP_URL or a separate MCP profile created by 'craft config add-mcp'. (not retryable)"
+	case "READ_UNAVAILABLE":
+		return "This connection appears write-only or lacks read scope. Switch to a read-capable profile. (not retryable)"
+	case "WRITE_UNAVAILABLE":
+		return "This connection lacks write permission. Switch to a write-capable profile. (not retryable)"
+	case "IMAGE_ASSET_UNAVAILABLE":
+		return "Validate the image URL with 'craft images view URL'. If it is expired, auth-gated, or a Craft r.craft.do short link that cannot resolve, export the image to a local file and insert it with 'craft upload FILE --page PAGE_ID' or 'craft upload FILE --sibling BLOCK_ID --position after'. (not retryable)"
 	case "USER_ERROR":
 		return "Check command usage with --help. (not retryable)"
 	default:
 		return ""
 	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsImpl(s, substr))
-}
-
-func containsImpl(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
 
 // isQuiet returns whether quiet mode is enabled
@@ -319,9 +406,10 @@ func isQuiet() bool {
 func dryRunOutput(action string, target map[string]interface{}) error {
 	if getOutputFormat() == "json" || jsonErrors {
 		result := map[string]interface{}{
-			"dry_run": true,
-			"action":  action,
-			"target":  target,
+			"dry_run":   true,
+			"validated": "local",
+			"action":    action,
+			"target":    target,
 		}
 		return outputJSON(result)
 	}

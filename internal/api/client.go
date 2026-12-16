@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -29,6 +31,7 @@ type APIError struct {
 	Err        string
 	Message    string
 	RawBody    string
+	Headers    map[string]string
 }
 
 func (e *APIError) Error() string {
@@ -47,9 +50,12 @@ func (e *APIError) Error() string {
 
 // Client represents the Craft API client
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL         string
+	apiKey          string
+	httpClient      *http.Client
+	ObserveWrite    func([]byte)
+	ObserveResponse func([]byte)
+	BeforeWrite     func(string, string, interface{}) error
 }
 
 // newHTTPClient creates an http.Client with secure defaults.
@@ -72,13 +78,17 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// validateBaseURL ensures the URL uses HTTPS.
-func validateBaseURL(baseURL string) error {
+// ValidateBaseURL requires HTTPS except for local loopback fixtures.
+func ValidateBaseURL(baseURL string) error {
 	if baseURL == "" {
 		return fmt.Errorf("base URL cannot be empty")
 	}
-	if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-		return fmt.Errorf("base URL must use HTTPS (got %q)", baseURL)
+	u, err := url.Parse(baseURL)
+	if err == nil && u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback() {
+		return nil
+	}
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("base URL must use HTTPS")
 	}
 	return nil
 }
@@ -91,43 +101,42 @@ func newTestClient(baseURL string) *Client {
 	}
 }
 
-// NewClient creates a new API client. Returns an error if the URL is not HTTPS.
-func NewClient(baseURL string) (*Client, error) {
-	if err := validateBaseURL(baseURL); err != nil {
-		return nil, err
-	}
-	return &Client{
-		baseURL:    baseURL,
-		httpClient: newHTTPClient(),
-	}, nil
-}
-
-// NewClientWithKey creates a new API client with an API key. Returns an error if the URL is not HTTPS.
-func NewClientWithKey(baseURL, apiKey string) (*Client, error) {
-	if err := validateBaseURL(baseURL); err != nil {
-		return nil, err
-	}
-	return &Client{
-		baseURL:    baseURL,
-		apiKey:     apiKey,
-		httpClient: newHTTPClient(),
-	}, nil
+func NewClient(baseURL string) *Client { return NewClientWithKey(baseURL, "") }
+func NewClientWithKey(baseURL, apiKey string) *Client {
+	return &Client{baseURL: baseURL, apiKey: apiKey, httpClient: newHTTPClient()}
 }
 
 // doRequest performs an HTTP request and handles errors
 func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error) {
+	// Documented GET operations never carry a JSON body, including typed nil maps.
+	if method == "GET" {
+		body = nil
+	}
+	if method != "GET" && c.BeforeWrite != nil {
+		if err := c.BeforeWrite(method, path, body); err != nil {
+			return nil, err
+		}
+	}
 	var reqBody io.Reader
 	if body != nil {
 		jsonData, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal request body: %w", err)
 		}
-		reqBody = bytes.NewBuffer(jsonData)
+		if bytes.Equal(jsonData, []byte("null")) {
+			body = nil
+		} else {
+			reqBody = bytes.NewBuffer(jsonData)
+		}
 	}
 
 	reqURL := fmt.Sprintf("%s%s", c.baseURL, path)
 	req, err := http.NewRequest(method, reqURL, reqBody)
 	if err != nil {
+		var endpointErr *url.Error
+		if errors.As(err, &endpointErr) {
+			err = endpointErr.Err
+		}
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
@@ -142,6 +151,10 @@ func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		var endpointErr *url.Error
+		if errors.As(err, &endpointErr) {
+			err = endpointErr.Err
+		}
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -155,9 +168,27 @@ func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, c.handleErrorResponse(resp.StatusCode, respBody)
+		return nil, c.errorWithHeaders(resp, respBody)
 	}
 
+	if c.ObserveResponse != nil {
+		c.ObserveResponse(respBody)
+	}
+	if method != "GET" && method != "HEAD" {
+		if c.ObserveWrite != nil {
+			c.ObserveWrite(respBody)
+		}
+		var result struct {
+			Items []map[string]interface{} `json:"items"`
+		}
+		if json.Unmarshal(respBody, &result) == nil {
+			for _, item := range result.Items {
+				if failure, ok := item["error"]; ok && failure != nil && failure != "" {
+					return nil, &APIError{StatusCode: 200, Err: "partial_failure", Message: "partial write failure; inspect per-item results before retrying", RawBody: string(respBody)}
+				}
+			}
+		}
+	}
 	return respBody, nil
 }
 
@@ -187,7 +218,7 @@ func (c *Client) handleErrorResponse(statusCode int, body []byte) error {
 		if c.apiKey != "" {
 			msg = "authentication failed: invalid or expired API key"
 		} else {
-			msg = "authentication required. Use --api-key or configure a profile with an API key"
+			msg = "authentication required. Configure a profile with --api-key-env or use CRAFT_API_KEY"
 		}
 	case 403:
 		// Check for specific permission messages in the response
@@ -253,7 +284,14 @@ func (c *Client) GetDocumentsFiltered(folderID, location string) (*models.Docume
 
 // GetDocument retrieves a single document by ID using the blocks endpoint
 func (c *Client) GetDocument(id string) (*models.Document, error) {
+	return c.GetDocumentWithDepth(id, -1)
+}
+
+func (c *Client) GetDocumentWithDepth(id string, depth int) (*models.Document, error) {
 	path := fmt.Sprintf("/blocks?id=%s", url.QueryEscape(id))
+	if depth >= 0 {
+		path += "&maxDepth=" + strconv.Itoa(depth)
+	}
 	data, err := c.doRequest("GET", path, nil)
 	if err != nil {
 		return nil, err
@@ -264,6 +302,14 @@ func (c *Client) GetDocument(id string) (*models.Document, error) {
 		return nil, fmt.Errorf("invalid response from API: %w", err)
 	}
 
+	if blocksResp.Markdown == "" {
+		var title struct {
+			Value string `json:"value"`
+		}
+		if json.Unmarshal(blocksResp.Extra["title"], &title) == nil {
+			blocksResp.Markdown = title.Value
+		}
+	}
 	// Combine markdown from all blocks (include title as H1 for readability)
 	markdown := CombineBlocksMarkdown(blocksResp, true)
 
@@ -274,15 +320,6 @@ func (c *Client) GetDocument(id string) (*models.Document, error) {
 	}
 
 	return doc, nil
-}
-
-// GetDocumentContentMarkdown returns only the document content markdown (excluding the title/header).
-func (c *Client) GetDocumentContentMarkdown(id string) (string, error) {
-	blocksResp, err := c.GetDocumentBlocks(id)
-	if err != nil {
-		return "", err
-	}
-	return CombineBlocksMarkdown(blocksResp, false), nil
 }
 
 // GetDocumentBlocks retrieves the raw blocks response for a document.
@@ -314,6 +351,14 @@ func (c *Client) GetDocumentBlocksWithDepth(id string, maxDepth int) (models.Blo
 
 // CombineBlocksMarkdown extracts and combines markdown from all blocks.
 func CombineBlocksMarkdown(resp models.BlocksResponse, includeTitle bool) string {
+	if resp.Markdown == "" {
+		var title struct {
+			Value string `json:"value"`
+		}
+		if json.Unmarshal(resp.Extra["title"], &title) == nil {
+			resp.Markdown = title.Value
+		}
+	}
 	var parts []string
 
 	// Add the document title/header
@@ -420,6 +465,25 @@ func (c *Client) CreateDocument(req *models.CreateDocumentRequest) (*models.Docu
 	return doc, nil
 }
 
+// CreateDocumentsRaw creates one or more documents using the documented REST payload shape.
+func (c *Client) CreateDocumentsRaw(req map[string]interface{}) ([]models.Document, error) {
+	data, err := c.doRequest("POST", "/documents", req)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp createDocumentsResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("invalid response from API: %w", err)
+	}
+
+	docs := make([]models.Document, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		docs = append(docs, models.Document{ID: item.ID, Title: item.Title})
+	}
+	return docs, nil
+}
+
 // blockPosition specifies where to insert a block
 type blockPosition struct {
 	PageID   string `json:"pageId"`
@@ -430,6 +494,11 @@ type blockPosition struct {
 type addBlockRequest struct {
 	Markdown string        `json:"markdown"`
 	Position blockPosition `json:"position"`
+}
+
+type addMarkdownAtPositionRequest struct {
+	Markdown string                 `json:"markdown"`
+	Position map[string]interface{} `json:"position"`
 }
 
 // addBlockResponse is the response from adding blocks
@@ -473,23 +542,24 @@ type deleteBlocksRequest struct {
 	BlockIDs []string `json:"blockIds"`
 }
 
-// deleteBlocksResponse is the response from deleting blocks
-type deleteBlocksResponse struct {
-	Items []struct {
-		ID string `json:"id"`
-	} `json:"items"`
-}
-
-// DeleteDocument soft-deletes a document by moving it to trash.
-func (c *Client) DeleteDocument(id string) error {
+// DeleteDocuments soft-deletes documents by moving them to trash in one request.
+func (c *Client) DeleteDocuments(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	req := struct {
 		DocumentIDs []string `json:"documentIds"`
 	}{
-		DocumentIDs: []string{id},
+		DocumentIDs: ids,
 	}
 
 	_, err := c.doRequest("DELETE", "/documents", req)
 	return err
+}
+
+// DeleteDocument soft-deletes a single document by moving it to trash.
+func (c *Client) DeleteDocument(id string) error {
+	return c.DeleteDocuments([]string{id})
 }
 
 // ClearDocumentContent deletes all content blocks within a document (does not delete the document itself).
@@ -515,6 +585,19 @@ func (c *Client) ClearDocumentContent(id string) (int, error) {
 	}
 
 	return len(blockIDs), nil
+}
+
+// DeleteBlocks deletes specific blocks by ID.
+func (c *Client) DeleteBlocks(blockIDs []string) error {
+	if len(blockIDs) == 0 {
+		return nil
+	}
+	deleteReq := deleteBlocksRequest{BlockIDs: blockIDs}
+	_, err := c.doRequest("DELETE", "/blocks", deleteReq)
+	if err != nil {
+		return fmt.Errorf("failed to delete blocks: %w", err)
+	}
+	return nil
 }
 
 // UpdateBlockMarkdown updates a block (including the document root page) using PUT /blocks.
@@ -574,6 +657,44 @@ func (c *Client) AppendMarkdown(docID, markdown string, chunkBytes int) (string,
 	return last, nil
 }
 
+// AddMarkdownAtPosition inserts markdown at a page/date/sibling position.
+// Position accepts pageId+start/end, date+start/end, or siblingId+before/after.
+func (c *Client) AddMarkdownAtPosition(markdown string, position map[string]interface{}, chunkBytes int) (string, error) {
+	if strings.TrimSpace(markdown) == "" {
+		return "", nil
+	}
+	if chunkBytes <= 0 {
+		chunkBytes = defaultInsertChunkBytes
+	}
+	if len(position) == 0 {
+		return "", fmt.Errorf("position is required")
+	}
+
+	chunks := SplitMarkdownIntoChunks(markdown, chunkBytes)
+	var last string
+	for _, chunk := range chunks {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		req := addMarkdownAtPositionRequest{
+			Markdown: chunk,
+			Position: position,
+		}
+		data, err := c.doRequest("POST", "/blocks", req)
+		if err != nil {
+			return "", err
+		}
+		var resp addBlockResponse
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return "", fmt.Errorf("invalid response from API: %w", err)
+		}
+		if len(resp.Items) > 0 {
+			last = resp.Items[len(resp.Items)-1].Markdown
+		}
+	}
+	return last, nil
+}
+
 // ReplaceDocumentContent replaces a document's content by clearing existing blocks and inserting the new markdown.
 func (c *Client) ReplaceDocumentContent(docID, markdown string, chunkBytes int) error {
 	if strings.TrimSpace(markdown) == "" {
@@ -597,20 +718,6 @@ func collectBlockIDs(block *models.Block, ids *[]string) {
 	}
 }
 
-// DeleteBlock deletes a specific block by ID
-func (c *Client) DeleteBlock(blockID string) error {
-	deleteReq := deleteBlocksRequest{
-		BlockIDs: []string{blockID},
-	}
-
-	_, err := c.doRequest("DELETE", "/blocks", deleteReq)
-	if err != nil {
-		return fmt.Errorf("failed to delete block: %w", err)
-	}
-
-	return nil
-}
-
 // ========== Folder Operations ==========
 
 // GetFolders retrieves all folders
@@ -632,7 +739,7 @@ func (c *Client) GetFolders() (*models.FolderList, error) {
 type createFolderRequest struct {
 	Folders []struct {
 		Name     string `json:"name"`
-		ParentID string `json:"parentId,omitempty"`
+		ParentID string `json:"parentFolderId,omitempty"`
 	} `json:"folders"`
 }
 
@@ -649,7 +756,7 @@ func (c *Client) CreateFolder(name string, parentID string) (*models.Folder, err
 	req := createFolderRequest{
 		Folders: []struct {
 			Name     string `json:"name"`
-			ParentID string `json:"parentId,omitempty"`
+			ParentID string `json:"parentFolderId,omitempty"`
 		}{{Name: name, ParentID: parentID}},
 	}
 
@@ -676,22 +783,22 @@ func (c *Client) CreateFolder(name string, parentID string) (*models.Folder, err
 
 // moveFolderRequest wraps the move folder request
 type moveFolderRequest struct {
-	Folders []struct {
-		ID       string `json:"id"`
-		ParentID string `json:"parentId"`
-	} `json:"folders"`
+	FolderIDs   []string    `json:"folderIds"`
+	Destination interface{} `json:"destination"`
 }
 
 // MoveFolder moves a folder to a new parent
 func (c *Client) MoveFolder(folderID, targetParentID string) error {
 	req := moveFolderRequest{
-		Folders: []struct {
-			ID       string `json:"id"`
-			ParentID string `json:"parentId"`
-		}{{ID: folderID, ParentID: targetParentID}},
+		FolderIDs: []string{folderID},
+	}
+	if targetParentID == "" {
+		req.Destination = map[string]string{"destination": "root"}
+	} else {
+		req.Destination = map[string]string{"parentFolderId": targetParentID}
 	}
 
-	_, err := c.doRequest("PUT", "/folders", req)
+	_, err := c.doRequest("PUT", "/folders/move", req)
 	return err
 }
 
@@ -700,10 +807,13 @@ type deleteFolderRequest struct {
 	FolderIDs []string `json:"folderIds"`
 }
 
-// DeleteFolder deletes a folder
-func (c *Client) DeleteFolder(folderID string) error {
+// DeleteFolders deletes folders by ID in one request.
+func (c *Client) DeleteFolders(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	req := deleteFolderRequest{
-		FolderIDs: []string{folderID},
+		FolderIDs: ids,
 	}
 
 	_, err := c.doRequest("DELETE", "/folders", req)
@@ -714,160 +824,39 @@ func (c *Client) DeleteFolder(folderID string) error {
 
 // moveDocumentRequest wraps the move document request
 type moveDocumentRequest struct {
-	Documents []struct {
-		ID       string `json:"id"`
-		FolderID string `json:"folderId,omitempty"`
-		Location string `json:"location,omitempty"` // unsorted, trash, etc.
-	} `json:"documents"`
+	DocumentIDs []string    `json:"documentIds"`
+	Destination interface{} `json:"destination"`
 }
 
-// MoveDocument moves a document to a folder or location
-func (c *Client) MoveDocument(docID, folderID, location string) error {
-	docMove := struct {
-		ID       string `json:"id"`
-		FolderID string `json:"folderId,omitempty"`
-		Location string `json:"location,omitempty"`
-	}{ID: docID}
-
-	if folderID != "" {
-		docMove.FolderID = folderID
+// MoveDocuments moves documents to a folder or location in one request.
+func (c *Client) MoveDocuments(ids []string, folderID, location string) error {
+	if len(ids) == 0 {
+		return nil
 	}
-	if location != "" {
-		docMove.Location = location
-	}
-
 	req := moveDocumentRequest{
-		Documents: []struct {
-			ID       string `json:"id"`
-			FolderID string `json:"folderId,omitempty"`
-			Location string `json:"location,omitempty"`
-		}{docMove},
+		DocumentIDs: ids,
+	}
+	if folderID != "" {
+		req.Destination = map[string]string{"folderId": folderID}
+	} else {
+		req.Destination = map[string]string{"destination": location}
 	}
 
-	_, err := c.doRequest("PUT", "/documents", req)
+	_, err := c.doRequest("PUT", "/documents/move", req)
 	return err
+}
+
+// MoveDocument moves a single document to a folder or location.
+func (c *Client) MoveDocument(docID, folderID, location string) error {
+	return c.MoveDocuments([]string{docID}, folderID, location)
 }
 
 // ========== Block Operations (Enhanced) ==========
 
-// GetBlock retrieves a specific block by ID with optional depth
-func (c *Client) GetBlock(blockID string) (*models.Block, error) {
-	path := fmt.Sprintf("/blocks?id=%s", url.QueryEscape(blockID))
-	data, err := c.doRequest("GET", path, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var block models.Block
-	if err := json.Unmarshal(data, &block); err != nil {
-		return nil, fmt.Errorf("invalid response from API: %w", err)
-	}
-
-	return &block, nil
-}
-
-// addBlockExtendedRequest is the request body for adding blocks with more control
-type addBlockExtendedRequest struct {
-	Markdown string `json:"markdown"`
-	Position struct {
-		PageID    string `json:"pageId,omitempty"`
-		Position  string `json:"position,omitempty"` // start, end, or block ID
-		SiblingID string `json:"siblingId,omitempty"`
-		Relative  string `json:"relative,omitempty"` // before, after
-	} `json:"position"`
-}
-
-// AddBlock adds a block with position control
-func (c *Client) AddBlock(pageID, markdown, position string) (*models.Block, error) {
-	req := addBlockExtendedRequest{
-		Markdown: markdown,
-	}
-	req.Position.PageID = pageID
-	req.Position.Position = position
-
-	data, err := c.doRequest("POST", "/blocks", req)
-	if err != nil {
-		return nil, err
-	}
-
-	var resp addBlockResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("invalid response from API: %w", err)
-	}
-
-	if len(resp.Items) == 0 {
-		return nil, fmt.Errorf("no block returned from API")
-	}
-
-	return &models.Block{
-		ID:       resp.Items[0].ID,
-		Type:     resp.Items[0].Type,
-		Markdown: resp.Items[0].Markdown,
-	}, nil
-}
-
-// AddBlockRelative adds a block relative to a sibling
-func (c *Client) AddBlockRelative(siblingID, markdown, relative string) (*models.Block, error) {
-	req := addBlockExtendedRequest{
-		Markdown: markdown,
-	}
-	req.Position.SiblingID = siblingID
-	req.Position.Relative = relative
-
-	data, err := c.doRequest("POST", "/blocks", req)
-	if err != nil {
-		return nil, err
-	}
-
-	var resp addBlockResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("invalid response from API: %w", err)
-	}
-
-	if len(resp.Items) == 0 {
-		return nil, fmt.Errorf("no block returned from API")
-	}
-
-	return &models.Block{
-		ID:       resp.Items[0].ID,
-		Type:     resp.Items[0].Type,
-		Markdown: resp.Items[0].Markdown,
-	}, nil
-}
-
-// moveBlockRequest is the request body for moving blocks
-type moveBlockRequest struct {
-	Blocks []struct {
-		ID       string `json:"id"`
-		Position struct {
-			PageID   string `json:"pageId,omitempty"`
-			Position string `json:"position,omitempty"`
-		} `json:"position"`
-	} `json:"blocks"`
-}
-
 // MoveBlock moves a block to a new position
 func (c *Client) MoveBlock(blockID, targetPageID, position string) error {
-	req := moveBlockRequest{
-		Blocks: []struct {
-			ID       string `json:"id"`
-			Position struct {
-				PageID   string `json:"pageId,omitempty"`
-				Position string `json:"position,omitempty"`
-			} `json:"position"`
-		}{{
-			ID: blockID,
-			Position: struct {
-				PageID   string `json:"pageId,omitempty"`
-				Position string `json:"position,omitempty"`
-			}{
-				PageID:   targetPageID,
-				Position: position,
-			},
-		}},
-	}
-
-	_, err := c.doRequest("PUT", "/blocks", req)
+	req := map[string]interface{}{"blockIds": []string{blockID}, "position": map[string]string{"pageId": targetPageID, "position": position}}
+	_, err := c.doRequest("PUT", "/blocks/move", req)
 	return err
 }
 
@@ -912,22 +901,7 @@ func (c *Client) RevertBlock(blockID string) (*models.Block, error) {
 	return &block, nil
 }
 
-// GetBlockImage fetches the binary image content for an image block.
-//
-// Endpoint: GET /blocks/{id}/image
-// The Craft REST API does not publicly document an image-fetch endpoint; this
-// path mirrors the sub-resource pattern used by `/blocks/{id}/revert`. The
-// `format` argument shapes the Accept header preference (e.g. "png", "jpeg",
-// "webp"); empty defaults to "image/*".
-//
-// The API may either:
-//   1. Return raw image bytes directly (Content-Type: image/...), or
-//   2. Return a JSON envelope (`{"assetUrl":"https://..."}` or `{"url":...}`)
-//      with a signed download URL — in which case this method follows the URL
-//      once (same Authorization, no other body) and returns the underlying
-//      bytes.
-//
-// Response body is capped at maxResponseBytes (50 MB).
+// GetBlockImage reads the image block and follows its signed asset URL.
 func (c *Client) GetBlockImage(blockID, format string) ([]byte, string, error) {
 	if blockID == "" {
 		return nil, "", fmt.Errorf("block ID is required")
@@ -938,7 +912,7 @@ func (c *Client) GetBlockImage(blockID, format string) ([]byte, string, error) {
 		accept = "image/" + format
 	}
 
-	path := fmt.Sprintf("/blocks/%s/image", url.PathEscape(blockID))
+	path := "/blocks?id=" + url.QueryEscape(blockID) + "&maxDepth=0"
 	body, ct, err := c.fetchBinary("GET", path, accept)
 	if err != nil {
 		return nil, "", err
@@ -973,7 +947,7 @@ func (c *Client) fetchBinary(method, path, accept string) ([]byte, string, error
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("request failed: %w", err)
+		return nil, "", fmt.Errorf("image request failed")
 	}
 	defer resp.Body.Close()
 
@@ -992,14 +966,7 @@ func (c *Client) fetchBinary(method, path, accept string) ([]byte, string, error
 	return body, resp.Header.Get("Content-Type"), nil
 }
 
-// fetchURL fetches a fully-qualified URL (used to follow image-redirect
-// envelopes returned by the API). One hop only — same auth header is sent so
-// the API can validate signed download URLs hosted on the same origin; the
-// http.Client's CheckRedirect policy strips it on cross-origin redirects.
-//
-// The redirect scheme must match the configured baseURL scheme to prevent
-// downgrade attacks (in production, baseURL is HTTPS so HTTP redirects are
-// rejected; tests use HTTP throughout via httptest).
+// Only send the Craft API key to the original connection origin.
 func (c *Client) fetchURL(rawURL, accept string) ([]byte, string, error) {
 	if rawURL == "" {
 		return nil, "", fmt.Errorf("redirect URL is empty")
@@ -1024,13 +991,13 @@ func (c *Client) fetchURL(rawURL, accept string) ([]byte, string, error) {
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	if c.apiKey != "" {
+	if c.apiKey != "" && baseParsed != nil && parsed.Host == baseParsed.Host {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("redirect fetch failed: %w", err)
+		return nil, "", fmt.Errorf("image download failed")
 	}
 	defer resp.Body.Close()
 
@@ -1058,11 +1025,15 @@ func isJSONContentType(ct string) bool {
 // existing convention).
 func parseImageRedirect(body []byte) (string, error) {
 	var env struct {
+		Type     string `json:"type"`
 		AssetURL string `json:"assetUrl"`
 		URL      string `json:"url"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return "", fmt.Errorf("invalid image envelope: %w", err)
+	}
+	if env.Type != "" && env.Type != "image" {
+		return "", fmt.Errorf("block is not an image")
 	}
 	if env.AssetURL != "" {
 		return env.AssetURL, nil
@@ -1075,29 +1046,26 @@ func parseImageRedirect(body []byte) (string, error) {
 
 // ========== Task Operations ==========
 
-// GetTask retrieves a single task by ID.
-//
-// Endpoint: GET /tasks/{id}
-// Mirrors the resource-by-id pattern used elsewhere (e.g. `/blocks?id=...`,
-// `/collections/{id}/schema`). The Craft REST API does not publicly document
-// the per-task endpoint; the path follows REST conventions.
+// GetTask reads a task block without scanning the entire task list.
 func (c *Client) GetTask(taskID string) (*models.Task, error) {
 	if taskID == "" {
 		return nil, fmt.Errorf("task ID is required")
 	}
 
-	path := fmt.Sprintf("/tasks/%s", url.PathEscape(taskID))
-	data, err := c.doRequest("GET", path, nil)
+	block, err := c.GetBlockWithOptions(taskID, 0, false)
 	if err != nil {
 		return nil, err
 	}
+	return TaskFromBlock(block)
+}
 
-	var task models.Task
-	if err := json.Unmarshal(data, &task); err != nil {
-		return nil, fmt.Errorf("invalid response from API: %w", err)
+// TaskFromBlock projects task fields without a second request.
+func TaskFromBlock(block *models.Block) (*models.Task, error) {
+	info := block.TaskInfo
+	if info == nil {
+		return nil, fmt.Errorf("block is not a task")
 	}
-
-	return &task, nil
+	return &models.Task{ID: block.ID, BlockID: block.ID, Markdown: block.Markdown, State: info.State, ScheduleDate: info.ScheduleDate, DeadlineDate: info.DeadlineDate, CompletedAt: info.CompletedAt, CanceledAt: info.CanceledAt, Repeat: info.Repeat}, nil
 }
 
 // GetTasks retrieves tasks with optional filters
@@ -1122,7 +1090,7 @@ func (c *Client) GetTasks(scope string) (*models.TaskList, error) {
 
 // GetDocumentTasks retrieves tasks for a specific document
 func (c *Client) GetDocumentTasks(docID string) (*models.TaskList, error) {
-	path := fmt.Sprintf("/tasks?documentId=%s", url.QueryEscape(docID))
+	path := fmt.Sprintf("/tasks?scope=document&documentId=%s", url.QueryEscape(docID))
 
 	data, err := c.doRequest("GET", path, nil)
 	if err != nil {
@@ -1140,40 +1108,53 @@ func (c *Client) GetDocumentTasks(docID string) (*models.TaskList, error) {
 // addTaskRequest is the request body for adding tasks
 type addTaskRequest struct {
 	Tasks []struct {
-		Markdown     string `json:"markdown"`
-		Location     string `json:"location,omitempty"` // inbox, document
-		DocumentID   string `json:"documentId,omitempty"`
-		ScheduleDate string `json:"scheduleDate,omitempty"`
-		DeadlineDate string `json:"deadlineDate,omitempty"`
+		Markdown string                 `json:"markdown"`
+		Repeat   *models.RepeatConfig   `json:"repeat,omitempty"`
+		TaskInfo map[string]interface{} `json:"taskInfo,omitempty"`
+		Location map[string]string      `json:"location,omitempty"`
 	} `json:"tasks"`
 }
 
 // addTaskResponse is the response from adding tasks
 type addTaskResponse struct {
 	Items []struct {
-		ID         string `json:"id"`
-		BlockID    string `json:"blockId"`
-		DocumentID string `json:"documentId"`
-		Markdown   string `json:"markdown"`
-		State      string `json:"state"`
+		ID         string           `json:"id"`
+		BlockID    string           `json:"blockId"`
+		DocumentID string           `json:"documentId"`
+		Markdown   string           `json:"markdown"`
+		State      string           `json:"state"`
+		TaskInfo   *models.TaskInfo `json:"taskInfo,omitempty"`
 	} `json:"items"`
 }
 
 // AddTask creates a new task
-func (c *Client) AddTask(markdown, location, docID, scheduleDate, deadlineDate string) (*models.Task, error) {
+func (c *Client) AddTask(markdown, location, docID, scheduleDate, deadlineDate string, repeat *models.RepeatConfig) (*models.Task, error) {
+	taskInfo := map[string]interface{}{}
+	if scheduleDate != "" {
+		taskInfo["scheduleDate"] = scheduleDate
+	}
+	if deadlineDate != "" {
+		taskInfo["deadlineDate"] = deadlineDate
+	}
+	if len(taskInfo) == 0 {
+		taskInfo = nil
+	}
+	locationObj := map[string]string{"type": location}
+	if location == "document" && docID != "" {
+		locationObj["documentId"] = docID
+	}
+
 	req := addTaskRequest{
 		Tasks: []struct {
-			Markdown     string `json:"markdown"`
-			Location     string `json:"location,omitempty"`
-			DocumentID   string `json:"documentId,omitempty"`
-			ScheduleDate string `json:"scheduleDate,omitempty"`
-			DeadlineDate string `json:"deadlineDate,omitempty"`
+			Markdown string                 `json:"markdown"`
+			Repeat   *models.RepeatConfig   `json:"repeat,omitempty"`
+			TaskInfo map[string]interface{} `json:"taskInfo,omitempty"`
+			Location map[string]string      `json:"location,omitempty"`
 		}{{
-			Markdown:     markdown,
-			Location:     location,
-			DocumentID:   docID,
-			ScheduleDate: scheduleDate,
-			DeadlineDate: deadlineDate,
+			Markdown: markdown,
+			Repeat:   repeat,
+			TaskInfo: taskInfo,
+			Location: locationObj,
 		}},
 	}
 
@@ -1192,38 +1173,98 @@ func (c *Client) AddTask(markdown, location, docID, scheduleDate, deadlineDate s
 	}
 
 	item := resp.Items[0]
+	state := item.State
+	schedule := ""
+	deadline := ""
+	completedAt := ""
+	canceledAt := ""
+	if item.TaskInfo != nil {
+		if item.TaskInfo.State != "" {
+			state = item.TaskInfo.State
+		}
+		schedule = item.TaskInfo.ScheduleDate
+		deadline = item.TaskInfo.DeadlineDate
+		completedAt = item.TaskInfo.CompletedAt
+		canceledAt = item.TaskInfo.CanceledAt
+	}
 	return &models.Task{
-		ID:         item.ID,
-		BlockID:    item.BlockID,
-		DocumentID: item.DocumentID,
-		Markdown:   item.Markdown,
-		State:      item.State,
+		ID:           item.ID,
+		BlockID:      item.BlockID,
+		DocumentID:   item.DocumentID,
+		Markdown:     item.Markdown,
+		State:        state,
+		ScheduleDate: schedule,
+		DeadlineDate: deadline,
+		CompletedAt:  completedAt,
+		CanceledAt:   canceledAt,
 	}, nil
+}
+
+// AddTasksRaw creates tasks using the documented REST payload shape.
+func (c *Client) AddTasksRaw(req map[string]interface{}) ([]models.Task, error) {
+	data, err := c.doRequest("POST", "/tasks", req)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp addTaskResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("invalid response from API: %w", err)
+	}
+
+	tasks := make([]models.Task, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		task := models.Task{
+			ID:         item.ID,
+			BlockID:    item.BlockID,
+			DocumentID: item.DocumentID,
+			Markdown:   item.Markdown,
+			State:      item.State,
+		}
+		if item.TaskInfo != nil {
+			if item.TaskInfo.State != "" {
+				task.State = item.TaskInfo.State
+			}
+			task.ScheduleDate = item.TaskInfo.ScheduleDate
+			task.DeadlineDate = item.TaskInfo.DeadlineDate
+			task.CompletedAt = item.TaskInfo.CompletedAt
+			task.CanceledAt = item.TaskInfo.CanceledAt
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, nil
 }
 
 // updateTaskRequest is the request body for updating tasks
 type updateTaskRequest struct {
-	Tasks []struct {
-		ID           string `json:"id"`
-		State        string `json:"state,omitempty"`
-		ScheduleDate string `json:"scheduleDate,omitempty"`
-		DeadlineDate string `json:"deadlineDate,omitempty"`
-	} `json:"tasks"`
+	TasksToUpdate []struct {
+		ID       string                 `json:"id"`
+		Repeat   *models.RepeatConfig   `json:"repeat,omitempty"`
+		TaskInfo map[string]interface{} `json:"taskInfo,omitempty"`
+	} `json:"tasksToUpdate"`
 }
 
-// UpdateTask updates a task's state or dates
-func (c *Client) UpdateTask(taskID, state, scheduleDate, deadlineDate string) error {
+// UpdateTask updates a task's state, dates, or repeat rule
+func (c *Client) UpdateTask(taskID, state, scheduleDate, deadlineDate string, repeat *models.RepeatConfig) error {
+	taskInfo := map[string]interface{}{}
+	if state != "" {
+		taskInfo["state"] = state
+	}
+	if scheduleDate != "" {
+		taskInfo["scheduleDate"] = scheduleDate
+	}
+	if deadlineDate != "" {
+		taskInfo["deadlineDate"] = deadlineDate
+	}
 	req := updateTaskRequest{
-		Tasks: []struct {
-			ID           string `json:"id"`
-			State        string `json:"state,omitempty"`
-			ScheduleDate string `json:"scheduleDate,omitempty"`
-			DeadlineDate string `json:"deadlineDate,omitempty"`
+		TasksToUpdate: []struct {
+			ID       string                 `json:"id"`
+			Repeat   *models.RepeatConfig   `json:"repeat,omitempty"`
+			TaskInfo map[string]interface{} `json:"taskInfo,omitempty"`
 		}{{
-			ID:           taskID,
-			State:        state,
-			ScheduleDate: scheduleDate,
-			DeadlineDate: deadlineDate,
+			ID:       taskID,
+			Repeat:   repeat,
+			TaskInfo: taskInfo,
 		}},
 	}
 
@@ -1231,17 +1272,37 @@ func (c *Client) UpdateTask(taskID, state, scheduleDate, deadlineDate string) er
 	return err
 }
 
-// deleteTaskRequest is the request body for deleting tasks
-type deleteTaskRequest struct {
-	TaskIDs []string `json:"taskIds"`
+// UpdateTasksRaw updates tasks using the documented REST payload shape.
+func (c *Client) UpdateTasksRaw(req map[string]interface{}) error {
+	_, err := c.doRequest("PUT", "/tasks", req)
+	return err
 }
 
-// DeleteTask deletes a task
-func (c *Client) DeleteTask(taskID string) error {
+// deleteTaskRequest is the request body for deleting tasks
+type deleteTaskRequest struct {
+	IDsToDelete []string `json:"idsToDelete"`
+}
+
+// DeleteTasks deletes tasks by ID in one request.
+func (c *Client) DeleteTasks(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	req := deleteTaskRequest{
-		TaskIDs: []string{taskID},
+		IDsToDelete: ids,
 	}
 
+	_, err := c.doRequest("DELETE", "/tasks", req)
+	return err
+}
+
+// DeleteTask deletes a single task.
+func (c *Client) DeleteTask(taskID string) error {
+	return c.DeleteTasks([]string{taskID})
+}
+
+// DeleteTasksRaw deletes tasks using the documented REST payload shape.
+func (c *Client) DeleteTasksRaw(req map[string]interface{}) error {
 	_, err := c.doRequest("DELETE", "/tasks", req)
 	return err
 }
@@ -1374,6 +1435,25 @@ func (c *Client) GetCollectionSchema(collectionID, format string) (*models.Colle
 	return &result, nil
 }
 
+// CreateCollectionRaw creates a collection using the documented/raw REST payload shape.
+func (c *Client) CreateCollectionRaw(req map[string]interface{}) (map[string]interface{}, error) {
+	data, err := c.doRequest("POST", "/collections", req)
+	if err != nil {
+		return nil, err
+	}
+	return decodeObjectResponse(data)
+}
+
+// UpdateCollectionSchemaRaw updates a collection schema using the documented/raw REST payload shape.
+func (c *Client) UpdateCollectionSchemaRaw(collectionID string, req map[string]interface{}) (map[string]interface{}, error) {
+	path := fmt.Sprintf("/collections/%s/schema", url.PathEscape(collectionID))
+	data, err := c.doRequest("PUT", path, req)
+	if err != nil {
+		return nil, err
+	}
+	return decodeObjectResponse(data)
+}
+
 // GetCollectionItems retrieves items from a collection
 func (c *Client) GetCollectionItems(collectionID string, maxDepth int) (*models.CollectionItemList, error) {
 	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
@@ -1396,18 +1476,21 @@ func (c *Client) GetCollectionItems(collectionID string, maxDepth int) (*models.
 
 // AddCollectionItem adds an item to a collection
 func (c *Client) AddCollectionItem(collectionID, title string, properties map[string]interface{}, allowNewOptions bool) (*models.CollectionItemList, error) {
+	if properties == nil {
+		properties = map[string]interface{}{}
+	}
 	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
 
 	req := struct {
 		Items []struct {
 			Title      string                 `json:"title"`
-			Properties map[string]interface{} `json:"properties,omitempty"`
+			Properties map[string]interface{} `json:"properties"`
 		} `json:"items"`
-		AllowNewSelectOptions bool `json:"allowNewSelectOptions"`
+		AllowNewSelectOptions bool `json:"allowNewSelectOptions,omitempty"`
 	}{
 		Items: []struct {
 			Title      string                 `json:"title"`
-			Properties map[string]interface{} `json:"properties,omitempty"`
+			Properties map[string]interface{} `json:"properties"`
 		}{{Title: title, Properties: properties}},
 		AllowNewSelectOptions: allowNewOptions,
 	}
@@ -1425,6 +1508,20 @@ func (c *Client) AddCollectionItem(collectionID, title string, properties map[st
 	return &result, nil
 }
 
+// AddCollectionItemsRaw adds collection items using the documented REST payload shape.
+func (c *Client) AddCollectionItemsRaw(collectionID string, req map[string]interface{}) (*models.CollectionItemList, error) {
+	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
+	data, err := c.doRequest("POST", path, req)
+	if err != nil {
+		return nil, err
+	}
+	var result models.CollectionItemList
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("invalid response from API: %w", err)
+	}
+	return &result, nil
+}
+
 // UpdateCollectionItem updates an item in a collection
 func (c *Client) UpdateCollectionItem(collectionID, itemID string, properties map[string]interface{}, allowNewOptions bool) error {
 	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
@@ -1434,7 +1531,7 @@ func (c *Client) UpdateCollectionItem(collectionID, itemID string, properties ma
 			ID         string                 `json:"id"`
 			Properties map[string]interface{} `json:"properties,omitempty"`
 		} `json:"itemsToUpdate"`
-		AllowNewSelectOptions bool `json:"allowNewSelectOptions"`
+		AllowNewSelectOptions bool `json:"allowNewSelectOptions,omitempty"`
 	}{
 		ItemsToUpdate: []struct {
 			ID         string                 `json:"id"`
@@ -1443,6 +1540,13 @@ func (c *Client) UpdateCollectionItem(collectionID, itemID string, properties ma
 		AllowNewSelectOptions: allowNewOptions,
 	}
 
+	_, err := c.doRequest("PUT", path, req)
+	return err
+}
+
+// UpdateCollectionItemsRaw updates collection items using the documented REST payload shape.
+func (c *Client) UpdateCollectionItemsRaw(collectionID string, req map[string]interface{}) error {
+	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
 	_, err := c.doRequest("PUT", path, req)
 	return err
 }
@@ -1459,6 +1563,24 @@ func (c *Client) DeleteCollectionItem(collectionID, itemID string) error {
 
 	_, err := c.doRequest("DELETE", path, req)
 	return err
+}
+
+// DeleteCollectionItemsRaw deletes collection items using the documented REST payload shape.
+func (c *Client) DeleteCollectionItemsRaw(collectionID string, req map[string]interface{}) error {
+	path := fmt.Sprintf("/collections/%s/items", url.PathEscape(collectionID))
+	_, err := c.doRequest("DELETE", path, req)
+	return err
+}
+
+func decodeObjectResponse(data []byte) (map[string]interface{}, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return map[string]interface{}{"ok": true}, nil
+	}
+	var result map[string]interface{}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("invalid response from API: %w", err)
+	}
+	return result, nil
 }
 
 // ========== Connection ==========
@@ -1510,12 +1632,40 @@ func (c *Client) AddComment(blockID, content string) (*models.CommentResponse, e
 	return &result, nil
 }
 
+// AddCommentsRaw adds comments using the documented REST payload shape.
+func (c *Client) AddCommentsRaw(req map[string]interface{}) (*models.CommentResponse, error) {
+	data, err := c.doRequest("POST", "/comments", req)
+	if err != nil {
+		return nil, err
+	}
+	var result models.CommentResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("invalid response from API: %w", err)
+	}
+	return &result, nil
+}
+
 // ========== Block Search ==========
 
 // SearchBlocks searches for blocks matching a pattern within a document.
 func (c *Client) SearchBlocks(blockID, pattern string, caseSensitive bool, beforeCount, afterCount int) (*models.BlockSearchResultList, error) {
+	return c.SearchBlocksWithOptions(blockID, pattern, caseSensitive, beforeCount, afterCount, false)
+}
+
+func (c *Client) SearchBlocksWithOptions(blockID, pattern string, caseSensitive bool, beforeCount, afterCount int, fetchBlocks bool) (*models.BlockSearchResultList, error) {
+	return c.SearchBlocksWithTarget("blockId", blockID, pattern, caseSensitive, beforeCount, afterCount, fetchBlocks)
+}
+
+// SearchBlocksWithTarget supports the distinct space, selected-document and daily-note contracts.
+func (c *Client) SearchBlocksWithTarget(targetKey, target, pattern string, caseSensitive bool, beforeCount, afterCount int, fetchBlocks bool) (*models.BlockSearchResultList, error) {
+	if targetKey != "blockId" && targetKey != "documentId" && targetKey != "date" {
+		return nil, fmt.Errorf("invalid block search target")
+	}
 	params := url.Values{}
-	params.Set("blockId", blockID)
+	if fetchBlocks {
+		params.Set("fetchBlocks", "true")
+	}
+	params.Set(targetKey, target)
 	params.Set("pattern", pattern)
 	if caseSensitive {
 		params.Set("caseSensitive", "true")
@@ -1542,23 +1692,25 @@ func (c *Client) SearchBlocks(blockID, pattern string, caseSensitive bool, befor
 
 // SearchOptions contains optional parameters for advanced document search.
 type SearchOptions struct {
-	Regexps              string
-	Location             string
-	FolderIDs            string
-	DocumentIDs          string
-	FetchMetadata        bool
-	CreatedDateGte       string
-	CreatedDateLte       string
-	LastModifiedDateGte  string
-	LastModifiedDateLte  string
-	DailyNoteDateGte     string
-	DailyNoteDateLte     string
+	Regexps             string
+	Location            string
+	FolderIDs           string
+	DocumentIDs         string
+	FetchMetadata       bool
+	CreatedDateGte      string
+	CreatedDateLte      string
+	LastModifiedDateGte string
+	LastModifiedDateLte string
+	DailyNoteDateGte    string
+	DailyNoteDateLte    string
 }
 
 // SearchDocumentsAdvanced searches for documents with full option support.
 func (c *Client) SearchDocumentsAdvanced(query string, opts SearchOptions) (*models.SearchResult, error) {
 	params := url.Values{}
-	params.Set("include", query)
+	if query != "" {
+		params.Set("include", query)
+	}
 
 	if opts.Regexps != "" {
 		params.Set("regexps", opts.Regexps)
@@ -1567,13 +1719,17 @@ func (c *Client) SearchDocumentsAdvanced(query string, opts SearchOptions) (*mod
 		params.Set("location", opts.Location)
 	}
 	if opts.FolderIDs != "" {
-		params.Set("folderIDs", opts.FolderIDs)
+		for _, id := range strings.Split(opts.FolderIDs, ",") {
+			params.Add("folderIds", id)
+		}
 	}
 	if opts.DocumentIDs != "" {
-		params.Set("documentIDs", opts.DocumentIDs)
+		for _, id := range strings.Split(opts.DocumentIDs, ",") {
+			params.Add("documentIds", id)
+		}
 	}
 	if opts.FetchMetadata {
-		params.Set("fetchMetadata", "true")
+		params.Set("fetchBlocks", "true")
 	}
 	if opts.CreatedDateGte != "" {
 		params.Set("createdDateGte", opts.CreatedDateGte)
@@ -1613,15 +1769,15 @@ func (c *Client) SearchDocumentsAdvanced(query string, opts SearchOptions) (*mod
 
 // ListDocumentsOptions contains optional parameters for advanced document listing.
 type ListDocumentsOptions struct {
-	FolderID             string
-	Location             string
-	FetchMetadata        bool
-	CreatedDateGte       string
-	CreatedDateLte       string
-	LastModifiedDateGte  string
-	LastModifiedDateLte  string
-	DailyNoteDateGte     string
-	DailyNoteDateLte     string
+	FolderID            string
+	Location            string
+	FetchMetadata       bool
+	CreatedDateGte      string
+	CreatedDateLte      string
+	LastModifiedDateGte string
+	LastModifiedDateLte string
+	DailyNoteDateGte    string
+	DailyNoteDateLte    string
 }
 
 // GetDocumentsAdvanced retrieves documents with full option support.
@@ -1746,6 +1902,11 @@ func (c *Client) AddBlockToDate(date, markdown, position string) (*models.Block,
 
 // doRequestRaw sends raw bytes with a custom content type.
 func (c *Client) doRequestRaw(method, path string, body []byte, contentType string) ([]byte, error) {
+	if method != "GET" && c.BeforeWrite != nil {
+		if err := c.BeforeWrite(method, path, map[string]interface{}{"bytes": len(body), "content_type": contentType}); err != nil {
+			return nil, err
+		}
+	}
 	var reqBody io.Reader
 	if body != nil {
 		reqBody = bytes.NewReader(body)
@@ -1754,6 +1915,10 @@ func (c *Client) doRequestRaw(method, path string, body []byte, contentType stri
 	reqURL := fmt.Sprintf("%s%s", c.baseURL, path)
 	req, err := http.NewRequest(method, reqURL, reqBody)
 	if err != nil {
+		var endpointErr *url.Error
+		if errors.As(err, &endpointErr) {
+			err = endpointErr.Err
+		}
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
@@ -1767,6 +1932,10 @@ func (c *Client) doRequestRaw(method, path string, body []byte, contentType stri
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		var endpointErr *url.Error
+		if errors.As(err, &endpointErr) {
+			err = endpointErr.Err
+		}
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -1780,16 +1949,49 @@ func (c *Client) doRequestRaw(method, path string, body []byte, contentType stri
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, c.handleErrorResponse(resp.StatusCode, respBody)
+		return nil, c.errorWithHeaders(resp, respBody)
 	}
 
+	if c.ObserveResponse != nil {
+		c.ObserveResponse(respBody)
+	}
+	if method != "GET" && method != "HEAD" {
+		if c.ObserveWrite != nil {
+			c.ObserveWrite(respBody)
+		}
+		var result struct {
+			Items []map[string]interface{} `json:"items"`
+		}
+		if json.Unmarshal(respBody, &result) == nil {
+			for _, item := range result.Items {
+				if failure, ok := item["error"]; ok && failure != nil && failure != "" {
+					return nil, &APIError{StatusCode: 200, Err: "partial_failure", Message: "partial write failure; inspect per-item results before retrying", RawBody: string(respBody)}
+				}
+			}
+		}
+	}
 	return respBody, nil
 }
 
 // UploadFile uploads a file as raw binary data.
 // Exactly one of pageID, date, or siblingID must be provided to indicate placement.
 func (c *Client) UploadFile(fileData []byte, pageID, date, siblingID, position string) (*models.UploadResponse, error) {
+	return c.UploadFileNamed(fileData, pageID, date, siblingID, position, "", "application/octet-stream")
+}
+
+func (c *Client) UploadFileNamed(fileData []byte, pageID, date, siblingID, position, fileName, contentType string) (*models.UploadResponse, error) {
 	params := url.Values{}
+	if fileName != "" {
+		params.Set("fileName", fileName)
+	}
+	if contentType == "" {
+		contentType = http.DetectContentType(fileData)
+		// General attachments use the documented binary transport. Preserve media
+		// types for inline image/video blocks; callers can still specify a MIME type.
+		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
+			contentType = "application/octet-stream"
+		}
+	}
 	if position != "" {
 		params.Set("position", position)
 	}
@@ -1808,7 +2010,7 @@ func (c *Client) UploadFile(fileData []byte, pageID, date, siblingID, position s
 		path = path + "?" + encoded
 	}
 
-	data, err := c.doRequestRaw("POST", path, fileData, "application/octet-stream")
+	data, err := c.doRequestRaw("POST", path, fileData, contentType)
 	if err != nil {
 		return nil, err
 	}
@@ -1888,28 +2090,6 @@ func (c *Client) GetBlockWithOptions(blockID string, maxDepth int, fetchMetadata
 
 // ========== Whiteboards ==========
 
-// CreateWhiteboard creates a new whiteboard block inside a page.
-func (c *Client) CreateWhiteboard(pageID string) (map[string]interface{}, error) {
-	req := map[string]interface{}{
-		"position": map[string]interface{}{
-			"pageId":   pageID,
-			"position": "end",
-		},
-	}
-
-	data, err := c.doRequest("POST", "/whiteboards", req)
-	if err != nil {
-		return nil, err
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("invalid response from API: %w", err)
-	}
-
-	return result, nil
-}
-
 // GetWhiteboardElements retrieves elements from a whiteboard.
 func (c *Client) GetWhiteboardElements(whiteboardID string) (map[string]interface{}, error) {
 	path := fmt.Sprintf("/whiteboards/%s/elements", url.PathEscape(whiteboardID))
@@ -1967,4 +2147,40 @@ func (c *Client) DeleteWhiteboardElements(whiteboardID string, elementIDs []stri
 	path := fmt.Sprintf("/whiteboards/%s/elements", url.PathEscape(whiteboardID))
 	_, err := c.doRequest("DELETE", path, req)
 	return err
+}
+
+// errorWithHeaders retains server rate-limit guidance without exposing request credentials.
+func (c *Client) errorWithHeaders(resp *http.Response, body []byte) error {
+	err := c.handleErrorResponse(resp.StatusCode, body)
+	if apiErr, ok := err.(*APIError); ok {
+		apiErr.Headers = map[string]string{}
+		for key, values := range resp.Header {
+			lower := strings.ToLower(key)
+			if lower == "retry-after" || strings.Contains(lower, "ratelimit") || strings.Contains(lower, "rate-limit") {
+				apiErr.Headers[key] = strings.Join(values, ", ")
+			}
+		}
+	}
+	return err
+}
+
+// RequestJSON exposes documented REST operations without discarding new fields.
+func (c *Client) RequestJSON(method, path string, payload interface{}) (json.RawMessage, error) {
+	data, err := c.doRequest(method, path, payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return json.RawMessage(`{}`), nil
+	}
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("invalid JSON response from API")
+	}
+	return json.RawMessage(data), nil
+}
+
+func (c *Client) SetTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		c.httpClient.Timeout = timeout
+	}
 }

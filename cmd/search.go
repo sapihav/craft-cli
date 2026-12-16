@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 
@@ -12,19 +13,48 @@ import (
 )
 
 var (
-	searchDocument       string
-	searchRegex          string
-	searchCaseSensitive  bool
-	searchContext        int
-	searchLocation       string
-	searchFolder         string
-	searchMetadata       bool
-	searchCreatedAfter   string
-	searchCreatedBefore  string
-	searchModifiedAfter  string
-	searchModifiedBefore string
-	searchLimit          int
+	searchDate             string
+	searchSelectedDocument string
+	searchDocuments        []string
+	searchRegex            string
+	searchCaseSensitive    bool
+	searchContext          int
+	searchBefore           int
+	searchAfter            int
+	searchDailyAfter       string
+	searchDailyBefore      string
+	searchLocation         string
+	searchFolders          []string
+	searchMetadata         bool
+	searchCreatedAfter     string
+	searchCreatedBefore    string
+	searchModifiedAfter    string
+	searchModifiedBefore   string
+	searchLimit            int
+	searchCount            bool
+	searchFields           string
 )
+
+// searchScope resolves multi-value --folder/--document flags into search parameters.
+type searchScope struct {
+	BlockDocID  string
+	FolderIDs   string
+	DocumentIDs string
+}
+
+// resolveSearchScope maps flag values to a search scope. Exactly one --document
+// keeps the existing block-search behavior; two or more scope a document search.
+func resolveSearchScope(folders, documents []string) searchScope {
+	scope := searchScope{FolderIDs: strings.Join(folders, ",")}
+	switch len(documents) {
+	case 0:
+	case 1:
+		scope.BlockDocID = documents[0]
+	default:
+		scope.DocumentIDs = strings.Join(documents, ",")
+	}
+	return scope
+}
 
 var searchCmd = &cobra.Command{
 	Use:   "search [query]",
@@ -38,55 +68,78 @@ Document search (default):
   craft search "budget" --folder <folder-id> --metadata
   craft search --created-after 2024-01-01 --modified-before 2024-12-31 "report"
 
+Multi-scope search:
+  craft search "budget" --folder ID1 --folder ID2
+  craft search "budget" --folder ID1,ID2
+  craft search "roadmap" --document DOC1,DOC2   # scoped document search
+
 Block search (with --document):
   craft search --document <doc-id> "keyword"
   craft search --document <doc-id> --regex "pattern" --case-sensitive
   craft search --document <doc-id> "term" --context 10`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if local, err := useLocalData(); err != nil {
+			return err
+		} else if local {
+			return localSearch(args)
+		}
 		client, err := getAPIClient()
 		if err != nil {
 			return err
 		}
 
 		format := getOutputFormat()
+		scope := resolveSearchScope(searchFolders, searchDocuments)
 
-		// Block search mode: --document is set
-		if searchDocument != "" {
-			if err := validateResourceID(searchDocument, "document ID"); err != nil {
-				return err
+		if searchDate != "" || searchSelectedDocument != "" {
+			if searchDate != "" && searchSelectedDocument != "" || len(searchDocuments) > 0 || len(searchFolders) > 0 {
+				return fmt.Errorf("choose one of --date, --document-id or --document")
 			}
-			return runBlockSearch(client, args, format)
+			return runBlockSearch(client, args, format, "")
+		}
+		// Block search mode: exactly one --document
+		if scope.BlockDocID != "" {
+			return runBlockSearch(client, args, format, scope.BlockDocID)
 		}
 
-		// Document search mode (default)
-		return runDocumentSearch(client, args, format)
+		// Document search mode (default; optionally scoped to folders/documents)
+		return runDocumentSearch(client, args, format, scope)
 	},
 }
 
 func init() {
+	searchCmd.Flags().IntVar(&searchBefore, "context-before", -1, "Context blocks before each match; overrides --context")
+	searchCmd.Flags().IntVar(&searchAfter, "context-after", -1, "Context blocks after each match; overrides --context")
+	searchCmd.Flags().StringVar(&searchDailyAfter, "daily-note-after", "", "Daily-note date lower bound YYYY-MM-DD")
+	searchCmd.Flags().StringVar(&searchDailyBefore, "daily-note-before", "", "Daily-note date upper bound YYYY-MM-DD")
+	searchCmd.Flags().BoolVar(&searchMetadata, "fetch-blocks", false, "Include matching blocks in document search responses")
 	rootCmd.AddCommand(searchCmd)
+	searchCmd.Flags().StringVar(&searchDate, "date", "", "Search a daily note by date (today, tomorrow, yesterday or YYYY-MM-DD)")
+	searchCmd.Flags().StringVar(&searchSelectedDocument, "document-id", "", "Search a document on a Selected Documents connection (documentId parameter)")
 
-	searchCmd.Flags().StringVar(&searchDocument, "document", "", "Document/block ID for block-level search")
+	searchCmd.Flags().StringSliceVar(&searchDocuments, "document", nil, "Document ID(s). One ID: block-level search. Multiple IDs (repeat or comma-separate): scope document search")
 	searchCmd.Flags().StringVar(&searchRegex, "regex", "", "RE2 regex pattern")
 	searchCmd.Flags().BoolVar(&searchCaseSensitive, "case-sensitive", false, "Case-sensitive matching (block search only)")
 	searchCmd.Flags().IntVar(&searchContext, "context", 5, "Number of surrounding blocks to include (block search only)")
 	searchCmd.Flags().StringVar(&searchLocation, "location", "", "Filter by location: unsorted, trash, templates, daily_notes")
-	searchCmd.Flags().StringVar(&searchFolder, "folder", "", "Filter by folder ID")
+	searchCmd.Flags().StringSliceVar(&searchFolders, "folder", nil, "Folder ID(s) to scope the search (repeat or comma-separate)")
 	searchCmd.Flags().BoolVar(&searchMetadata, "metadata", false, "Include document metadata in results")
 	searchCmd.Flags().StringVar(&searchCreatedAfter, "created-after", "", "Filter: created on or after date (YYYY-MM-DD)")
 	searchCmd.Flags().StringVar(&searchCreatedBefore, "created-before", "", "Filter: created on or before date (YYYY-MM-DD)")
 	searchCmd.Flags().StringVar(&searchModifiedAfter, "modified-after", "", "Filter: modified on or after date (YYYY-MM-DD)")
 	searchCmd.Flags().StringVar(&searchModifiedBefore, "modified-before", "", "Filter: modified on or before date (YYYY-MM-DD)")
-	searchCmd.Flags().IntVar(&searchLimit, "limit", 0, "Maximum number of results to return (0 = all, API max is 20)")
+	searchCmd.Flags().IntVar(&searchLimit, "limit", 20, "Maximum number of results to return (0 = all, API max is 20)")
+	searchCmd.Flags().BoolVar(&searchCount, "count", false, "Output only the matching result count")
+	searchCmd.Flags().StringVar(&searchFields, "fields", "", "Comma-separated fields to include in JSON output (e.g. documentId,markdown)")
 }
 
 // runBlockSearch executes a block-level search within a document.
-func runBlockSearch(client *api.Client, args []string, format string) error {
+func runBlockSearch(client *api.Client, args []string, format, docID string) error {
 	// Determine the search pattern: positional arg or --regex
 	pattern := ""
 	if len(args) > 0 {
-		pattern = args[0]
+		pattern = regexp.QuoteMeta(args[0])
 	}
 	if searchRegex != "" {
 		pattern = searchRegex
@@ -95,9 +148,27 @@ func runBlockSearch(client *api.Client, args []string, format string) error {
 		return fmt.Errorf("block search requires a query argument or --regex pattern")
 	}
 
-	result, err := client.SearchBlocks(searchDocument, pattern, searchCaseSensitive, searchContext, searchContext)
+	before, after := searchContext, searchContext
+	if searchBefore >= 0 {
+		before = searchBefore
+	}
+	if searchAfter >= 0 {
+		after = searchAfter
+	}
+	targetKey, target := "blockId", docID
+	if searchDate != "" {
+		targetKey, target = "date", searchDate
+	}
+	if searchSelectedDocument != "" {
+		targetKey, target = "documentId", searchSelectedDocument
+	}
+	result, err := client.SearchBlocksWithTarget(targetKey, target, pattern, searchCaseSensitive, before, after, searchMetadata)
 	if err != nil {
 		return err
+	}
+
+	if searchCount {
+		return outputCount(len(result.Items))
 	}
 
 	if len(result.Items) == 0 {
@@ -111,7 +182,7 @@ func runBlockSearch(client *api.Client, args []string, format string) error {
 }
 
 // runDocumentSearch executes an advanced document search.
-func runDocumentSearch(client *api.Client, args []string, format string) error {
+func runDocumentSearch(client *api.Client, args []string, format string, scope searchScope) error {
 	query := ""
 	if len(args) > 0 {
 		query = args[0]
@@ -123,10 +194,12 @@ func runDocumentSearch(client *api.Client, args []string, format string) error {
 	}
 
 	opts := api.SearchOptions{
-		Regexps:             searchRegex,
-		Location:            searchLocation,
-		FolderIDs:           searchFolder,
-		FetchMetadata:       searchMetadata,
+		Regexps:          searchRegex,
+		Location:         searchLocation,
+		FolderIDs:        scope.FolderIDs,
+		DocumentIDs:      scope.DocumentIDs,
+		FetchMetadata:    searchMetadata,
+		DailyNoteDateGte: searchDailyAfter, DailyNoteDateLte: searchDailyBefore,
 		CreatedDateGte:      searchCreatedAfter,
 		CreatedDateLte:      searchCreatedBefore,
 		LastModifiedDateGte: searchModifiedAfter,
@@ -138,7 +211,16 @@ func runDocumentSearch(client *api.Client, args []string, format string) error {
 		return err
 	}
 
-	if searchLimit > 0 && len(result.Items) > searchLimit {
+	if searchCount {
+		if isJSONFormat(format) {
+			return outputJSON(map[string]interface{}{"count": result.Total, "_metadata": result.Metadata})
+		}
+		return outputCount(result.Total)
+	}
+
+	originalReturned := len(result.Items)
+	truncated := searchLimit > 0 && len(result.Items) > searchLimit
+	if truncated {
 		result.Items = result.Items[:searchLimit]
 	}
 
@@ -148,7 +230,17 @@ func runDocumentSearch(client *api.Client, args []string, format string) error {
 		printStatus("Found %d result(s)\n", len(result.Items))
 	}
 
+	if searchFields != "" {
+		items, err := projectItems(result.Items, searchFields)
+		if err != nil {
+			return err
+		}
+		return outputJSON(payloadWithMetadata(items, result.Total, truncated, originalReturned, len(result.Items), "craft search "+quoteMCPArg(query)+" --limit 0"))
+	}
 	if format == FormatJSON {
+		if truncated {
+			return outputJSON(payloadWithMetadata(result.Items, result.Total, true, originalReturned, len(result.Items), "craft search "+quoteMCPArg(query)+" --limit 0"))
+		}
 		return outputSearchResultsPayload(result, format)
 	}
 	return outputSearchResults(result.Items, format)

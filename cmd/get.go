@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	outputFile  string
-	getMaxDepth int
+	outputFile      string
+	getMaxDepth     int
+	allowOutsideCWD bool
 )
 
 var getCmd = &cobra.Command{
@@ -35,6 +36,11 @@ Examples:
   craft get abc123 --format rich          # Pretty terminal output`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if local, err := useLocalData(); err != nil {
+			return err
+		} else if local {
+			return localGet(args[0])
+		}
 		client, err := getAPIClient()
 		if err != nil {
 			return err
@@ -55,6 +61,9 @@ Examples:
 
 			// If output file is specified, write to file
 			if outputFile != "" {
+				if err := validateOutputPath(outputFile, allowOutsideCWD); err != nil {
+					return err
+				}
 				return writeBlocksToFile(&blocksResp, format)
 			}
 
@@ -69,19 +78,22 @@ Examples:
 		}
 
 		// Legacy formats use Document model
-		doc, err := client.GetDocument(docID)
+		doc, err := client.GetDocumentWithDepth(docID, getMaxDepth)
 		if err != nil {
 			return err
 		}
 
 		// If output file is specified, write markdown to file
 		if outputFile != "" {
+			if err := validateOutputPath(outputFile, allowOutsideCWD); err != nil {
+				return err
+			}
 			content := doc.Markdown
 			if content == "" {
 				content = doc.Content
 			}
 
-			if err := os.WriteFile(outputFile, []byte(content), 0644); err != nil {
+			if err := writeAtomicOutput(outputFile, []byte(content)); err != nil {
 				return fmt.Errorf("failed to write to file: %w", err)
 			}
 
@@ -117,7 +129,7 @@ func writeBlocksToFile(blocksResp *models.BlocksResponse, format string) error {
 		content = sb.String()
 	}
 
-	if err := os.WriteFile(outputFile, []byte(content), 0644); err != nil {
+	if err := writeAtomicOutput(outputFile, []byte(content)); err != nil {
 		return fmt.Errorf("failed to write to file: %w", err)
 	}
 
@@ -130,5 +142,6 @@ func writeBlocksToFile(blocksResp *models.BlocksResponse, format string) error {
 func init() {
 	rootCmd.AddCommand(getCmd)
 	getCmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write document content to file")
-	getCmd.Flags().IntVar(&getMaxDepth, "max-depth", -1, "Maximum block nesting depth (-1 = all, 0 = top level only)")
+	getCmd.Flags().IntVar(&getMaxDepth, "max-depth", 2, "Maximum block nesting depth (-1 = all, 0 = top level only)")
+	getCmd.Flags().BoolVar(&allowOutsideCWD, "allow-outside-cwd", false, "Allow --output paths outside the current working directory")
 }
